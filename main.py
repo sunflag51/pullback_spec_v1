@@ -1084,4 +1084,362 @@ def app():
     elif choice.startswith('先人'):masters_app(st)
     else:legacy_app()
 
+
+# v6: prospective daily state machine. Older screens remain unchanged.
+PROCESS_METHODS=('W6 移動平均押し目','Y6 Spring再確認','O6 フラット追跡','M6 波VCP追跡')
+PROCESS_VARIANTS=('形状・価格のみ（研究）','上昇環境','上昇環境＋追加警戒')
+
+def process6_distribution(b):
+    """Research: expire after 25 sessions or a subsequent close >= event close * 1.05."""
+    c=b.Close.to_numpy(float);v=b.Volume.to_numpy(float);active=[];rows=[];valid=[]
+    for i in range(len(b)):
+        ok=i>0 and np.isfinite([c[i],c[i-1],v[i],v[i-1]]).all() and min(c[i],c[i-1],v[i],v[i-1])>0
+        valid.append(ok);aged=recovered=0;keep=[]
+        for j,p in active:
+            if i-j>=25:aged+=1
+            elif np.isfinite(c[i]) and c[i]>=p*1.05:recovered+=1
+            else:keep.append((j,p))
+        active=keep
+        hit=bool(ok and c[i]/c[i-1]-1<-.002 and v[i]>v[i-1])
+        if hit:active.append((i,c[i]))
+        known=len(valid)>=25 and all(valid[-25:])
+        rows.append((len(active) if known else np.nan,aged,recovered,hit))
+    return pd.DataFrame(rows,index=b.index,columns=['dist_active','dist_aged','dist_recovered','dist_hit'])
+
+def process6_features(x,b,vol):
+    f=five_features(x,b,vol);w=weekly_evidence(x);wk=w.reindex(x.index,method='ffill');c=x.Close
+    f['weekly_known']=wk[['ma30','slope1','slope4','above4','cloud_top']].notna().all(axis=1)
+    f['slope4_pct']=100*wk.slope4/(wk.ma30-wk.slope4)
+    f['week_basic']=f.weekly_known&(wk.above4==4)&(wk.slope1>0)&(wk.slope4>0)&(wk.Close>wk.ma30)&(c>wk.ma30)
+    f['week_confirm']=f.week_basic&(wk.Close>wk.cloud_top)&(c>wk.cloud_top)
+    f['stage6']=np.select([~f.weekly_known,f.week_basic&(f.slope4_pct>.5),f.week_basic,(wk.Close>wk.ma30)&(wk.slope4>0),(wk.Close<wk.ma30)&(wk.slope4<0)],['不足','上昇定着・傾き大','上昇定着・傾き小','形成・移行候補','長期下落条件'],default='長期上昇条件外')
+    f=f.join(process6_distribution(vol).reindex(x.index))
+    rs=(c/b.Close.reindex(x.index)).dropna();f['rs_line']=rs*100
+    for n in (20,60,252):f[f'rs{n}']=(rs/rs.shift(n)-1)*100
+    f['rs20_ok']=(f.rs20>0)&(rs>=rs.rolling(10).mean()).reindex(x.index,fill_value=False)
+    # Independent price/volume warnings. No inference of institutional intent.
+    f['support_break']=c<f.prior_floor
+    f['rs_weak']=f.rs20<0
+    f['short_supply']=f.short_weak&(f.supply_count>=1)
+    f['supply_known']=f[['vr20','supply_count','prior_floor','atr']].notna().all(axis=1)&(x.Volume.gt(0).rolling(21).sum()==21)
+    return f
+
+def process6_proposals(x,f,i):
+    """Known at this close, available for decisions starting NEXT session."""
+    q=x.iloc[:i+1];r=f.iloc[i];bar=q.iloc[-1];out={}
+    def make(method,pivot,support,stop,pct,kind,key,detail,life):
+        if np.isfinite([pivot,support,stop]).all() and 0<stop<support<=pivot:
+            out[method]=dict(pivot=float(pivot),support=float(support),stop=float(stop),cap=float(pivot*(1+pct/100)),kind=kind,key=key,detail=detail,life=life)
+    for n in (20,50):
+        ma=q[f'SMA{n}'].iloc[-2];old=q[f'SMA{n}'].iloc[-7]
+        if np.isfinite([ma,old,r.vr20]).all() and ma>old and abs(bar.Low/ma-1)<=.01 and bar.Close>=ma and r.vr20<=.8:
+            # Stop below actual touch and known MA; frozen at formation.
+            make(PROCESS_METHODS[0],ma,ma,min(ma,bar.Low)*.995,2,'pull',str(q.index[-1]),f'{n}日線接近・出来高0.8倍以下',5);break
+    if r.spring and np.isfinite(r.prior_floor) and bar.Volume>0:
+        make(PROCESS_METHODS[1],r.prior_floor,r.prior_floor,bar.Low*.995,5,'spring',str(q.index[-1]),'35日谷線を一時下抜け、終値で回復',10)
+        if PROCESS_METHODS[1] in out:out[PROCESS_METHODS[1]].update(spring_low=float(bar.Low),spring_vol=float(bar.Volume))
+    n,p,stop=five_flat(q)
+    if n and bar.Close<=p:
+        make(PROCESS_METHODS[2],p,stop/.995,stop,5,'break',f'{p:.8f}/{stop:.8f}',f'{n}本ベース確定',20)
+    z=five_waves(q)
+    if z['wave_shape'] and bar.Close<=z['wave_pivot']:
+        p=z['wave_pivot'];stop=z['wave_stop'];make(PROCESS_METHODS[3],p,stop/.995,stop,2,'break',f'{p:.8f}/{stop:.8f}',f'収縮{z["wave_count"]}回：{z["wave_widths"]}%',15)
+    return out
+
+def process6_gates(x,f,b,i,s=Settings(),base=None):
+    r=f.iloc[i];c=x.Close.iloc[i];a=base if base is not None else evaluate_pullback(x.iloc[:i+1],b,s)
+    def tri(known,passed):return bool(passed) if known else None
+    return {
+        '週足上昇・雲':tri(r.weekly_known,r.week_confirm),
+        '日足雲':tri(np.isfinite(r.day_cloud),r.day_cloud_ok),
+        '50日線上':tri(np.isfinite(r.ma50),c>r.ma50),
+        '市場上昇':tri(r.market_known,r.market_up),
+        '市場売り圧力・単純':tri(np.isfinite(r.dist25),r.dist25<5),
+        '市場売り圧力・失効考慮':tri(np.isfinite(r.dist_active),r.dist_active<5),
+        'RS20日':tri(np.isfinite(r.rs20),r.rs20_ok),
+        'RS60日':tri(np.isfinite(r.rs60),r.rs60>0),
+        'RS252日':tri(r.rs_proxy_known,r.rs_proxy),
+        'TT7':tri(r.tt_known,r.tt7),
+        '突破失敗なし':tri(r.supply_known,not r.upthrust),
+        '短期価格悪化なし':tri(r.supply_known,not r.short_supply),
+        '需給警戒なし':tri(r.supply_known,r.supply_count==0),
+        '旧需給警戒なし':tri(np.isfinite(a['cmf']) and a['obv_comparison_known'],not(a['is_confirmed_danger'] or a['cmf_deteriorating'] or a['obv_deteriorating']))}
+
+PROCESS_CORE=('週足上昇・雲','日足雲','50日線上','市場上昇','突破失敗なし','短期価格悪化なし')
+PROCESS_EXTRA=('市場売り圧力・失効考慮','RS20日','需給警戒なし','旧需給警戒なし')
+
+def process6_track(x,f,b,start,s=Settings(),proposal_fn=None,gate_fn=None):
+    """Frozen setup state. No future prices, even for identifying an expired setup.
+    Raw confirmation is independent of environment; variants share same signal date.
+    A terminal signal consumes setup, including a rejected next open.
+    """
+    proposal_fn=proposal_fn or process6_proposals;gate_fn=gate_fn or process6_gates
+    first=int(x.index.searchsorted(pd.Timestamp(start)));begin=max(60,first-120)
+    active={};seen={m:set() for m in PROCESS_METHODS};serial=0;log=[];daily=[];candidates=[];checks=[]
+    for i in range(begin,len(x)):
+        dt=x.index[i];bar=x.iloc[i];prev=x.iloc[i-1];r=f.iloc[i];proposal=proposal_fn(x,f,i)
+        def note(m,a,state,reason):
+            log.append(dict(date=dt,i=i,method=m,setup_id=a['id'],state=state,reason=reason,formed=x.index[a['born']],pivot=a['pivot'],support=a['support'],stop=a['stop'],cap=a['cap']))
+            a['state']=state;a['reason']=reason
+        for m in PROCESS_METHODS:
+            a=active.get(m);terminal=False;trigger=False
+            if a is None:
+                z=proposal.get(m)
+                if z and z['key'] not in seen[m]:
+                    serial+=1;a=dict(z,id=f'{m[:2]}-{serial}',born=i,state='形成確定',reason=z['detail']);seen[m].add(z['key']);active[m]=a
+                    note(m,a,'形成確定',z['detail']+'／価格固定・次の足から確認')
+                else:
+                    if i>=first:daily.append(dict(date=dt,i=i,method=m,setup_id='',state='形成待ち',reason='新しい確定形状を待つ',pivot=np.nan,support=np.nan,stop=np.nan,cap=np.nan))
+                    continue
+            else:
+                age=i-a['born'];p=a['pivot'];sup=a['support'];stop=a['stop'];kind=a['kind'];c=bar.Close
+                invalid=(bar.Low<=stop or c<sup or (kind=='spring' and bar.Low<a['spring_low']))
+                if invalid:
+                    note(m,a,'監視終了・支持割れ','支持線終値割れ／Stop水準到達');terminal=True
+                elif age>a['life'] or (a['state'] in ('突破後再確認待ち','再確認成立') and kind=='break' and i-a['break_i']>5):
+                    note(m,a,'監視終了・期限','追跡期限経過');terminal=True
+                elif kind=='break':
+                    if a['state']=='再確認成立' and c<p:
+                        note(m,a,'監視終了・突破失敗','再確認後に固定ピボットを終値で割った');terminal=True
+                    elif a['state']=='再確認成立':
+                        if c>prev.High and c>bar.Open and r.vr20>=1.2 and c>p:
+                            trigger=True
+                    elif a['state']=='突破後再確認待ち':
+                        if c<p:note(m,a,'監視終了・突破失敗','終値が固定ピボット未満');terminal=True
+                        elif p*.99<=bar.Low<=p*1.01 and c>=p and r.vr20<=.8:
+                            note(m,a,'再確認成立','低出来高でピボット付近を再確認・次足反発待ち')
+                    elif prev.Close<=p<c:
+                        if r.volume_ratio>=1.4 and c>bar.Open and c<=a['cap']:trigger=True
+                        else:
+                            a['break_i']=i;note(m,a,'突破後再確認待ち','突破したが出来高・陽線・価格条件不足／飛びつかない')
+                    elif bar.High>p and c<p:
+                        note(m,a,'監視終了・突破失敗','日中上抜け後、終値で固定ピボット未満');terminal=True
+                    elif a['state']=='形成確定':note(m,a,'突破待ち','固定ピボットの終値突破を待つ')
+                elif kind=='spring':
+                    if a['state']=='再確認成立':
+                        if c>prev.High and c>bar.Open and r.vr20>=1.2:trigger=True
+                    elif a['spring_low']<=bar.Low<=sup*1.02 and 0<bar.Volume<=a['spring_vol']*.8 and c>=sup:
+                        note(m,a,'再確認成立','Spring安値維持・出来高減少／次足反発待ち')
+                    elif a['state']=='形成確定':note(m,a,'再確認待ち','Spring後の低出来高テストを待つ')
+                else:
+                    if c>prev.High and c>bar.Open and r.rebound_vol:trigger=True
+                    elif a['state']=='形成確定':note(m,a,'反発待ち','安値・支持維持、出来高を伴う反発待ち')
+                if trigger:
+                    g=gate_fn(x,f,b,i,s);core=all(g[k] is True for k in PROCESS_CORE);extra_keys=PROCESS_EXTRA+(('TT7',) if m==PROCESS_METHODS[3] else ());extra=all(g[k] is True for k in extra_keys)
+                    lower=max(p,r.ma50,r.week30,r.week_cloud,r.day_cloud) if np.isfinite([r.ma50,r.week30,r.week_cloud,r.day_cloud]).all() else np.nan
+                    # Raw reference does not require week/cloud data; it is NOT a purchase recommendation.
+                    raw_price=bool(0<stop<c and p<c<=a['cap']);env_price=bool(raw_price and np.isfinite(lower) and c>lower)
+                    candidate=dict(method=m,setup_id=a['id'],date=dt,i=i,formed=x.index[a['born']],pivot=p,support=sup,stop=stop,cap=a['cap'],lower=lower,raw_price=raw_price,env_price=env_price,core=core,extra=extra,**{f'gate_{k}':v for k,v in g.items()})
+                    candidates.append(candidate)
+                    for k,v in g.items():checks.append(dict(date=dt,method=m,setup_id=a['id'],condition=k,result='不足' if v is None else '成立' if v else '未成立'))
+                    fail=[k+('不足' if g[k] is None else '未成立') for k in PROCESS_CORE+extra_keys if g[k] is not True]
+                    state='厳選GO・翌始値待ち' if env_price and core and extra else '確認成立・購入見送り'
+                    reason=(' / '.join(fail) or '追加条件成立')+(' / 価格範囲外' if not env_price else '')
+                    note(m,a,state,reason);terminal=True
+            if i>=first:daily.append(dict(date=dt,i=i,method=m,setup_id=a['id'],state=a['state'],reason=a['reason'],pivot=a['pivot'],support=a['support'],stop=a['stop'],cap=a['cap']))
+            if terminal:active.pop(m,None)
+    cols=['method','setup_id','date','i','formed','pivot','support','stop','cap','lower','raw_price','env_price','core','extra']
+    return pd.DataFrame(daily),pd.DataFrame(log,columns=['date','i','method','setup_id','state','reason','formed','pivot','support','stop','cap']),pd.DataFrame(candidates) if candidates else pd.DataFrame(columns=cols),pd.DataFrame(checks,columns=['date','method','setup_id','condition','result'])
+
+def process6_legacy(x,b,f,start,s=Settings()):
+    w=weekly_evidence(x);d=cloud_bounds(x);rows=[];gates=[]
+    for i in range(max(60,int(x.index.searchsorted(pd.Timestamp(start)))),len(x)):
+        dt=x.index[i];v=evaluate_v3(x.iloc[:i+1],b,s,w,d)
+        for name,key in zip(FIVE_METHODS[:2],[MODES_V3[0],MODES_V3[8]]):
+            z=v[key];rows.append(dict(mode=name,i=i,date=dt,signal=z['signal'],pivot=z['valley'],cap=z['buy_cap'],lower=z['strict_lower'],stop=z['stop'],reason=' / '.join(z['reasons'])))
+        if v[MODES_V3[8]]['signal']=='GO':
+            gates.append(dict(date=dt,i=i,**process6_gates(x,f,b,i,s,v[MODES_V3[0]])))
+    return pd.DataFrame(rows),pd.DataFrame(gates)
+
+def process6_evaluate(x,candidates,legacy,start,cost=10.,adverse=3.):
+    """Independent candidate cohorts; opening checks stored separately from close decisions."""
+    rows=[];opening=[]
+    for r in candidates.itertuples(index=False):
+        if r.date<pd.Timestamp(start):continue
+        for label,ok,lower in zip(PROCESS_VARIANTS,(r.raw_price,r.env_price and r.core,r.env_price and r.core and r.extra),(r.pivot,r.lower,r.lower)):
+            mode=r.method+'／'+label
+            if not ok:continue
+            rows.append(dict(mode=mode,i=r.i,date=r.date,signal='GO',pivot=r.pivot,cap=r.cap,lower=lower,stop=r.stop,reason='終値確認'))
+    new=pd.DataFrame(rows,columns=['mode','i','date','signal','pivot','cap','lower','stop','reason']);hist=pd.concat([legacy,new],ignore_index=True) if len(legacy) and len(new) else (legacy.copy() if len(legacy) else new.copy())
+    for r in hist[hist.signal=='GO'].itertuples(index=False):
+        if r.i+1>=len(x):state='翌始値未確定';op=np.nan;loss=np.nan;day=pd.NaT
+        else:
+            op=float(x.Open.iloc[r.i+1]);day=x.index[r.i+1];loss=(1-r.stop/op)*100
+            reason=[]
+            if op<r.pivot or op<=r.lower:reason.append('価格下限')
+            if op>r.cap:reason.append('高値追い')
+            if not 0<r.stop<op:reason.append('Stop矛盾')
+            state='始値見送り：'+'・'.join(reason) if reason else '始値成立・仮想約定'
+        opening.append(dict(mode=r.mode,signal_date=r.date,open_date=day,open=op,cap=r.cap,lower=r.lower,stop=r.stop,risk_pct=loss,state=state))
+    e=master_backtest(x,hist,cost,adverse);stats=[]
+    for mode in FIVE_METHODS[:2]+tuple(m+'／'+k for m in PROCESS_METHODS for k in PROCESS_VARIANTS):
+        for h in (5,10,20):
+            q=e[(e['mode']==mode)&(e.horizon==h)] if len(e) else e
+            for label in ('全GO','始値確認','始値確認・重複なし','始値＋損失5%・重複なし'):
+                g=q.copy()
+                if len(g) and label!='全GO':g=g[g.risk5_ok if label.startswith('始値＋') else g.open_ok]
+                if len(g) and '重複なし' in label:
+                    ids=[];last=-1
+                    for idx,r in g.sort_values('i').iterrows():
+                        if r.i>=last:ids.append(idx);last=r.i+h
+                    g=g.loc[ids]
+                stats.append(dict(方式=mode,保有本数=h,区分=label,件数=len(g),**{'平均損益%':g.return_pct.mean() if len(g) else np.nan,'利益割合%':100*g.return_pct.gt(0).mean() if len(g) else np.nan,'5日逆行率%':100*g.early_bad.mean() if len(g) else np.nan,'最悪逆行%':g.mae_pct.min() if len(g) else np.nan,'Stopあり平均%':g.stop_return_pct.mean() if len(g) else np.nan}))
+    return hist,e,pd.DataFrame(stats),pd.DataFrame(opening)
+
+def process6_iaudit(gates,e):
+    """Same original I candidates, one added gate at a time; not cumulative."""
+    if gates.empty:return pd.DataFrame()
+    q=e[(e['mode']==FIVE_METHODS[1])&(e.horizon==20)] if len(e) else pd.DataFrame(columns=['date','return_pct','early_bad','mae_pct']);j=gates.merge(q[['date','return_pct','early_bad','mae_pct']],on='date',how='left');rows=[]
+    for k in gates.columns[2:]:
+        for label,mask in [('成立',j[k].eq(True)),('未成立',j[k].eq(False)),('不足',j[k].isna())]:
+            g=j[mask];q=g[g.return_pct.notna()];rows.append(dict(追加条件=k,区分=label,候補=len(g),評価=len(q),**{'20日平均%':q.return_pct.mean(),'5日逆行率%':100*q.early_bad.mean() if len(q) else np.nan,'最悪逆行%':q.mae_pct.min()}))
+    return pd.DataFrame(rows)
+
+def process6_warning_audit(x,f,start,cost=10.,adverse=3.):
+    # Evaluate each warning on the same eligible days, not mutually exclusive priority labels.
+    idx=x.index;end=x.Close.shift(-5);op=x.Open.shift(-1)
+    low=pd.concat([x.Low.shift(-j) for j in range(1,6)],axis=1).min(axis=1,skipna=False)
+    eligible=(idx>=pd.Timestamp(start))&end.notna()&op.notna()&low.notna()
+    bad=low/op-1<=-adverse/100;ret=(end/op*(1-cost/10000)/(1+cost/10000)-1)*100
+    rows=[]
+    for label,known,hit in [('上抜け失敗',f.supply_known,f.upthrust),('努力と結果の不一致',f.supply_known,f.effort_no_result),('10日内需給警戒足',f.supply_known,f.supply_count>=1),('需給＋短期価格悪化',f.supply_known,f.short_supply),('前日35日谷線割れ',f.prior_floor.notna(),f.support_break),('RS20日マイナス',f.rs20.notna(),f.rs_weak),('市場単純5回以上',f.dist25.notna(),f.dist25>=5),('市場失効考慮5回以上',f.dist_active.notna(),f.dist_active>=5)]:
+        for name,mask in [('警戒あり',known&hit),('警戒なし',known&~hit),('不足',~known)]:
+            m=eligible&mask;n=int(m.sum());num=int((m&bad).sum());total=int((eligible&bad).sum());rows.append(dict(警戒材料=label,区分=name,件数=n,逆行件数=num,**{'5日逆行率%':100*num/n if n else np.nan,'全逆行捕捉%':100*num/total if total else np.nan,'5日平均%':ret[m].mean()}))
+    return pd.DataFrame(rows)
+
+def process6_position(x,f,b,i,stop,cost=10.,style='一括固定',h=20,gate_fn=None):
+    """Matched 20-session budget simulation. Raise stops only AFTER a confirmed low."""
+    gate_fn=gate_fn or process6_gates
+    if i+h>=len(x):return None,[]
+    entry=float(x.Open.iloc[i+1]);fee=cost/10000
+    if not (0<stop<entry and 1-stop/entry<=.05+1e-12):return None,[]
+    staged=style!='一括固定';trail=style=='試し玉＋Stop引上げ';cash=1.;qty=0.;fills=[];events=[];pending=False
+    def record(j,kind,price,reason):events.append(dict(date=x.index[j],event=kind,price=price,stop=stop,投入率=100*(1-cash),reason=reason))
+    def buy(j,price,amount):
+        nonlocal cash,qty
+        amount=min(amount,cash);cash-=amount;qty+=amount/(price*(1+fee));fills.append(price);record(j,'初回購入' if len(fills)==1 else '追加購入',price,'資金枠内・含み損で追加しない')
+    buy(i+1,entry,.5 if staged else 1.)
+    exit_price=float(x.Close.iloc[i+h]);exit_reason='20本終了';exit_i=i+h
+    for j in range(i+1,i+h+1):
+        bar=x.iloc[j];op=float(bar.Open)
+        if op<=stop:exit_price=op;exit_reason='Stop窓開け';exit_i=j;break
+        if staged and pending and len(fills)<3:
+            ref=float(x.Close.iloc[j-1]);threshold=entry*(1+.02*len(fills))
+            if op>max(fills)*(1+fee)/(1-fee) and op>=threshold and ref<=op<=ref*1.01 and (1-stop/op)<=.05+1e-12:
+                buy(j,op,.3 if len(fills)==1 else .2)
+            else:record(j,'追加見送り',op,'翌始値の価格・利益・Stop損失幅を再確認')
+        if bar.Low<=stop:exit_price=stop;exit_reason='Stop';exit_i=j;break
+        pending=False
+        if j>=i+h:continue
+        # j-2 pivot becomes known only at j close. New stop applies from j+1 open.
+        if trail and j-2>=i+1:
+            ll=x.Low.iloc[j-4:j+1].to_numpy(float)
+            if len(ll)==5 and ll[2]<min(ll[0],ll[1],ll[3],ll[4]):
+                level=float(ll[2]*.995)
+                if stop<level<bar.Close:
+                    stop=level;record(j,'Stop引上げ',stop,'左右2本確定した押し安値の0.5%下・翌営業日から有効')
+        if staged and len(fills)<3:
+            threshold=entry*(1+.02*len(fills))
+            if bar.Close>=threshold and bar.Close>max(fills)*(1+fee)/(1-fee) and bar.Close>x.High.iloc[max(0,j-5):j].max():
+                g=gate_fn(x,f,b,j);pending=all(g[k] is True for k in PROCESS_CORE+PROCESS_EXTRA)
+                if pending:record(j,'追加候補',float(bar.Close),'利益・直前5本高値突破・上昇環境成立／翌始値確認')
+    record(exit_i,'決済',exit_price,exit_reason);value=cash+qty*exit_price*(1-fee)
+    return dict(return_pct=(value-1)*100,adds=len(fills)-1,invested_pct=(1-cash)*100,exit_date=x.index[exit_i],exit_reason=exit_reason,final_stop=stop),events
+
+def process6_positions(x,f,b,e,cost):
+    rows=[];logs=[]
+    if len(e):
+        modes=[FIVE_METHODS[1]]+[m+'／'+PROCESS_VARIANTS[2] for m in PROCESS_METHODS]
+        for mode in modes:
+            q=e[(e['mode']==mode)&(e.horizon==20)&e.risk5_ok];last=-1
+            for r in q.sort_values('i').itertuples(index=False):
+                if r.i<last:continue
+                last=r.i+20
+                for style in ('一括固定','試し玉固定','試し玉＋Stop引上げ'):
+                    result,events=process6_position(x,f,b,r.i,r.stop,cost,style)
+                    if result is not None:
+                        rows.append(dict(mode=mode,signal_date=r.date,style=style,**result));logs.extend(dict(mode=mode,signal_date=r.date,style=style,**z) for z in events)
+    detail=pd.DataFrame(rows);out=[]
+    if len(detail):
+        for (m,k),g in detail.groupby(['mode','style'],sort=False):out.append(dict(方式=m,購入管理=k,件数=len(g),**{'平均資金損益%':g.return_pct.mean(),'最悪資金損益%':g.return_pct.min(),'追加あり件数':int(g.adds.gt(0).sum()),'平均投入率%':g.invested_pct.mean()}))
+    return pd.DataFrame(out),detail,pd.DataFrame(logs)
+
+def process6_environment_log(f,start):
+    series={'週足ステージ':f.stage6,'週足・雲':f.week_confirm.where(f.weekly_known),'市場上昇':f.market_up.where(f.market_known),'市場売り圧力':f.dist_active.ge(5).where(f.dist_active.notna()),'RS20日':f.rs20_ok.where(f.rs20.notna()),'需給＋短期悪化':f.short_supply.where(f.supply_known)}
+    rows=[]
+    for k,v in series.items():
+        z=v.map(lambda a:'不足' if pd.isna(a) else str(a) if isinstance(a,str) else '成立' if bool(a) else '未成立');prev=z.shift()
+        for dt in z.index[(z!=prev)&prev.notna()&(z.index>=pd.Timestamp(start))]:rows.append(dict(date=dt,項目=k,変更前=prev.loc[dt],変更後=z.loc[dt]))
+    return pd.DataFrame(rows,columns=['date','項目','変更前','変更後']).sort_values(['date','項目']).reset_index(drop=True)
+
+def process6_app(st):
+    st.title('先人5人・売買過程の追跡研究 v6.0')
+    st.caption('本人の公式・認定ソフトではありません。公開された考え方を参考にした独自研究条件。注文は行いません。')
+    with st.sidebar:
+        ticker=st.text_input('銘柄','WMT').strip().upper();bench=resolve_benchmark_auto(ticker,st.text_input('市場指数（空欄で自動）',''))
+        vb=st.text_input('市場出来高代理','SPY' if bench=='^GSPC' else bench).strip().upper() or bench
+        asof=st.date_input('分析日（確定した日足）',date.today()-timedelta(days=1),max_value=date.today());years=st.selectbox('過去検証年数',[1,3,5],index=2)
+        cost=st.number_input('片道コスト bp',0.,100.,10.);adverse=st.number_input('5日内逆行基準%',.1,20.,3.)
+        selected=st.selectbox('チャートに表示する追跡方式',PROCESS_METHODS,index=0)
+    st.markdown('**まず形状を記録 → 次の足を待つ → 反発・突破を確認 → 上昇環境を点検 → 翌始値を確認。**')
+    st.write('A/Iは旧条件のまま。新4方式の「形状・価格のみ」は研究対照であり、購入許可ではありません。厳選GOは週足・日足・市場・追加警戒すべてが成立した時の翌始値待ちです。')
+    if not st.button('売買過程を追跡・検証',type='primary'):return
+    try:
+        begin=(pd.Timestamp(asof)-pd.DateOffset(years=years)).date();start=begin-timedelta(days=850);end=asof+timedelta(days=1)
+        x=prepare_indicators(download_data(ticker,start=start,end=end).loc[:pd.Timestamp(asof)]);b=download_data(bench,start=start,end=end).loc[:pd.Timestamp(asof)];vol=b if vb==bench else download_data(vb,start=start,end=end).loc[:pd.Timestamp(asof)]
+        if len(x)<61 or x.index[-1]<pd.Timestamp(begin):raise ValueError('分析期間内の有効日足が不足しています。')
+        with st.spinner('確定足だけで監視過程を再現・集計中'):
+            f=process6_features(x,b,vol);daily,log,cand,checks=process6_track(x,f,b,begin);legacy,gates=process6_legacy(x,b,f,begin)
+            hist,e,summary,opening=process6_evaluate(x,cand,legacy,begin,cost,adverse);audit=process6_iaudit(gates,e);warn=process6_warning_audit(x,f,begin,cost,adverse);pos,pdetail,plog=process6_positions(x,f,b,e,cost);envlog=process6_environment_log(f,begin)
+        now=f.iloc[-1];latest=daily[daily.date==x.index[-1]][['method','state','reason','pivot','support','cap','stop']];old=legacy[legacy.date==x.index[-1]][['mode','signal','reason','pivot','cap','stop']]
+        evidence={k:fmt(now[k]) for k in ['stage6','slope4_pct','week30','week_cloud','day_cloud','week_confirm','market_up','dist25','dist_active','dist_recovered','rs20','rs60','rs252','upthrust','effort_no_result','short_supply']}
+        st.subheader('① 現在の上昇環境');st.write(evidence)
+        st.caption('市場売り圧力：単純25日集計と、発生日終値から5%回復または25営業日経過で失効する研究用集計を比較。週足は確定週のみ。')
+        st.subheader('② 現在何を待っているか');st.dataframe(latest,hide_index=True);st.dataframe(old,hide_index=True)
+        import plotly.graph_objects as go
+        q=x.tail(180);fig=go.Figure(go.Candlestick(x=q.index,open=q.Open,high=q.High,low=q.Low,close=q.Close,increasing_line_color='#dc2626',decreasing_line_color='#15803d',name=ticker))
+        for k,label,col in [('SMA20','20日線','#d97706'),('SMA50','50日線','#2563eb'),('SMA200','200日線','#7c3aed')]:fig.add_scatter(x=q.index,y=q[k],name=label,line=dict(color=col))
+        z=daily[daily.method==selected].set_index('date').reindex(q.index)
+        for k,label,col in [('pivot','固定ピボット','#dc2626'),('support','固定支持線','#15803d'),('cap','買値上限','#d97706'),('stop','Stop','#64748b')]:fig.add_scatter(x=q.index,y=z[k],name=label,line=dict(color=col,dash='dot'),connectgaps=False)
+        zlog=log[(log.method==selected)&(log.date>=q.index[0])];fig.add_scatter(x=zlog.date,y=x.Close.reindex(zlog.date).to_numpy(),mode='markers',marker=dict(size=8,color='#2563eb'),text=zlog.state+'：'+zlog.reason,hovertemplate='%{x|%Y-%m-%d}<br>%{text}<extra></extra>',name='判断変更')
+        fig.update_layout(template='plotly_white',font=dict(color='black'),height=540,xaxis_rangeslider_visible=False,legend=dict(orientation='h'));st.plotly_chart(fig,use_container_width=True)
+        st.subheader('③ 判断変更の履歴');st.markdown('**上昇環境・警戒の変化**');st.dataframe(envlog.tail(20),hide_index=True);st.markdown('**選択した購入方式の監視履歴**');st.dataframe(log[log.method==selected].tail(40).round(3),hide_index=True)
+        recent=log[log.date>=pd.Timestamp(begin)];states=recent.groupby(['method','state']).size().rename('回数').reset_index();st.dataframe(states,hide_index=True)
+        st.caption('一つの形状には識別番号を付け、監視中は支持線・ピボット・Stopを固定。終了した形状は同じ価格組では再開しません。別形状は新規候補。過去データから毎回再構築し、常時監視や通知は行いません。')
+        st.subheader('④ 翌営業日の始値確認');st.dataframe(opening.tail(40).round(3),hide_index=True)
+        if len(opening):opening_counts=opening.groupby(['mode','state']).size().rename('件数').reset_index()
+        else:opening_counts=pd.DataFrame()
+        # Candidate funnel uses same dates and frozen prices, not independent daily flags.
+        candidate_counts=[]
+        for m in PROCESS_METHODS:
+            g=cand[(cand.method==m)&(cand.date>=pd.Timestamp(begin))]
+            candidate_counts.append(dict(方式=m,反発突破確認=len(g),価格成立=int(g.raw_price.sum()),上昇環境成立=int((g.env_price&g.core).sum()),追加警戒も成立=int((g.env_price&g.core&g.extra).sum())))
+        cc=pd.DataFrame(candidate_counts)
+        st.subheader('⑤ どこで候補が減ったか');st.dataframe(cc,hide_index=True)
+        if len(checks):st.dataframe(checks[checks.date>=pd.Timestamp(begin)].groupby(['method','condition','result']).size().rename('件数').reset_index(),hide_index=True)
+        tab=summary[(summary.保有本数==20)&summary.区分.str.contains('重複なし')]
+        st.subheader('⑥ 20営業日・重複なしの比較');st.dataframe(tab.round(3),hide_index=True)
+        st.caption('各方式内で20営業日の固定保有区間の重複を除外。始値＋損失5%は別研究。Stopによる実損失は窓開けや費用で超えることがあります。')
+        st.subheader('⑦ 原仕様Iの同じGO候補に、条件を一つずつ追加');st.dataframe(audit.round(3),hide_index=True);st.caption('各条件を独立に追加した場合の成立・見送り・不足を集計。条件の組み合わせを最適化していません。')
+        st.subheader('⑧ 騙し・需給警戒の個別検証');st.dataframe(warn.round(3),hide_index=True)
+        st.subheader('⑨ 購入後の過程：試し玉・Stop引上げ');st.dataframe(pos.round(3),hide_index=True);st.dataframe(plog.tail(30).round(3),hide_index=True)
+        st.caption('同じ初回購入日、想定損失5%以内。50/30/20の資金配分、利益時のみ追加、確定押し安値に合わせてStopを上げる比較。Stopを下げない。固定20日枠で資金を比較し、口座全体の複利運用ではありません。')
+        with st.expander('5・10・20日 全成績'):st.dataframe(summary.round(3),hide_index=True)
+        report=f'【先人5人・売買過程追跡 v6.0】{ticker}／{bench}／出来高代理{vb}／{x.index[-1].date()}／{begin}／片道{cost}bp／逆行{adverse}%\n'+str(evidence)
+        for title,t in [('現在の追跡',latest),('原仕様A/I',old),('判断変更回数',states),('候補段階',cc),('始値結果',opening_counts),('20日重複なし',tab),('Iの個別条件',audit),('警戒個別',warn),('購入後管理',pos),('直近の環境変更',envlog.tail(12)),('直近の判断変更',log.tail(16))]:
+            report+='\n【'+title+'】\n'+(t.round(3).to_string(index=False,na_rep='不足') if len(t) else '候補・データなし')
+        st.caption('研究用：数値基準・追跡期限は独自設定。週足は金曜確定（祝日週は保守的遅延）、調整後日足、欠損行除外。翌始値を観測して同値で仮想約定。決算・所属業種・税為替・実約定・口座運用は未反映。')
+        st.subheader('ChatGPT相談用レポート');st.code(report,language=None);st.download_button('レポート保存',report,'process6_report.txt')
+        for name,t in [('日別監視',daily),('判断変更',log),('環境変更',envlog),('候補と個別条件',cand),('条件明細',checks),('翌始値',opening),('事後検証',e),('旧Iの追加条件',gates),('購入後管理明細',pdetail),('購入後判断履歴',plog),('指標',f)]:st.download_button(name+'CSV',t.to_csv(index=name=='指標').encode('utf-8-sig'),name+'.csv')
+    except Exception as exc:st.error(f'実行できません：{exc}')
+
+def app():
+    import streamlit as st
+    st.set_page_config(page_title='先人5人・売買過程追跡 v6.0',layout='wide')
+    choice=st.sidebar.radio('研究プログラム選択',['売買過程追跡 v6.0','先人5人統合研究 v5.0','先人の売買法研究 v4.0','従来の谷線押し目 v3.0'])
+    if choice.startswith('売買過程'):process6_app(st)
+    elif choice.startswith('先人5人'):five_app(st)
+    elif choice.startswith('先人'):masters_app(st)
+    else:legacy_app()
+
 if __name__=='__main__':app()
