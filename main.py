@@ -2180,4 +2180,343 @@ def app():
     elif 'v4.0' in choice:masters_app(st)
     else:legacy_app()
 
+
+# v9: matched confirmation-event research. v8 remains unchanged and selectable.
+V9_STOP_RULES=('従来Stop','支持線-0.5ATR','支持線-1ATR','従来Stop・1ATR以上','従来Stop・5%制限なし（研究）')
+V9_RISK=.05
+
+def process9_geometry(anchor,original,atr,rule):
+    if not np.isfinite([anchor,original,atr]).all() or not 0<original<anchor or atr<=0:return np.nan
+    if rule==V9_STOP_RULES[1]:return min(original,anchor-.5*atr)
+    if rule==V9_STOP_RULES[2]:return min(original,anchor-atr)
+    return original
+
+
+def process9_support(x,i,anchor,atr):
+    """Only completed bars and confirmed left/right 2 pivots. No future data."""
+    if not np.isfinite([anchor,atr]).all() or atr<=0:return dict(touches=np.nan,pivot_lows=0,higher_low=None,support_age=np.nan)
+    q=x.iloc[max(0,i-59):i+1];l=q.Low.to_numpy(float);c=q.Close.to_numpy(float)
+    ids=[j for j in range(2,len(q)-2) if l[j]<min(l[j-2],l[j-1],l[j+1],l[j+2])]
+    near=(np.abs(l-anchor)<=.5*atr)&(c>=anchor)
+    # Count separate touch episodes, not individual consecutive bars.
+    touches=int(np.sum(near & ~np.r_[False,near[:-1]]))
+    return dict(touches=touches,pivot_lows=len(ids),higher_low=bool(l[ids[-1]]>l[ids[-2]]) if len(ids)>=2 else None,support_age=len(q)-1-ids[-1] if ids else np.nan)
+
+
+def process9_sources(x,f,b,r,start):
+    """Compare on the same observed confirmations, not a fresh full strategy replay.
+    Use representative next-open branch (first confirmation per setup), and A/I GO days.
+    Original branch selection is frozen; wider stops do not alter its prior history.
+    """
+    rows=[];start=pd.Timestamp(start);cache={}
+    def add(z,strict,old=False):
+        i=int(z['i']);v=f.iloc[i];stop=float(z['stop']);anchor=stop/(.985 if old else .995)
+        if i not in cache:cache[i]=process7_gates(x,f,b,i)
+        g=cache[i];req=V7_STRICT+ (('TT7',) if z.get('method')==PROCESS_METHODS[3] else ()) if strict else ()
+        # A/I is a historical comparison, not a new strict purchase permission.
+        if old: req=V7_STRICT
+        fails=[k+('不足' if g.get(k) is None else '未成立') for k in req if g.get(k) is not True]
+        floor=max([v.ma50,v.week30,v.week_cloud,v.day_cloud]) if np.isfinite([v.ma50,v.week30,v.week_cloud,v.day_cloud]).all() else np.nan
+        lower=max(float(z['pivot']),floor) if (strict or old) and np.isfinite(floor) else float(z['pivot'])
+        if (strict or old) and not np.isfinite(floor):lower=np.nan
+        if old:lower=max(lower,float(z['lower'])) if np.isfinite(lower) else np.nan
+        zz=dict(source=z['mode'],method=z.get('method',z['mode']),setup_id=z.get('setup_id','') or f'old-{i}',i=i,date=x.index[i],pivot=float(z['pivot']),cap=float(z['cap']),anchor=anchor,original_stop=stop,lower=lower,close=float(x.Close.iloc[i]),atr=float(v.atr),gate_ok=not fails,gate_reason='／'.join(fails),strict=bool(strict or old),old=old)
+        zz.update({k:v.get(k,np.nan) for k in V8_FEATURES});zz.update(process9_support(x,i,anchor,zz['atr']));rows.append(zz)
+    for z in r['legacy'].loc[lambda q:(q.signal=='GO')&(q.date>=start)].to_dict('records'):add(z,True,True)
+    c=r['candidates']
+    if len(c):
+        for z in c[(c.date>=start)&c.first_confirm.eq(True)&c.policy.eq(V8_POLICIES[1])].to_dict('records'):add(z,z['context']==V8_CONTEXTS[1])
+    return pd.DataFrame(rows)
+
+
+def process9_check(z,stop,rule,op):
+    """Frozen previous-close price limits; open alone may determine entry price.
+    A minimum ATR distance is a lower bound, not an excuse to move a stop.
+    """
+    atr=z['atr'];lo=z['lower'];cap=z['cap'];risk_limited=rule!=V9_STOP_RULES[-1]
+    if not np.isfinite([lo,cap,stop,atr]).all() or stop<=0 or atr<=0:return np.nan,np.nan,'価格・ATR不足'
+    lo=max(lo,stop);hi=min(cap,stop/(1-V9_RISK)) if risk_limited else cap
+    if rule==V9_STOP_RULES[3]:lo=max(lo,stop+atr)
+    if hi<=lo:return lo,hi,'価格・損失幅矛盾'
+    if not z['gate_ok']:return lo,hi,'環境未成立・不足'
+    if z['close']<=z['lower']:return lo,hi,'確認日下限未成立'
+    if not np.isfinite(op):return lo,hi,'翌始値未確定'
+    if op<=lo:return lo,hi,'翌始値下限未成立'
+    if op>hi:return lo,hi,'翌始値上限超過'
+    return lo,hi,'仮想約定'
+
+
+def process9_recovery(x,f,b,z,cost=10.,adverse=3.,gate_fn=None):
+    """Observe post-stop recovery and at most one separately reported reentry.
+    Reentry uses a NEW confirmed higher low after stop; previous close only gates;
+    same original cap, 5% max initial risk, within original 20-bar observation window.
+    No averaging down: initial position is already closed. No account simulation.
+    """
+    gate_fn=gate_fn or process7_gates;i=int(z['i']);end=min(i+20,len(x)-1)
+    if not str(z.get('stop_exit_reason','')).startswith('Stop') or pd.isna(z.get('stop_exit_date',pd.NaT)):return {}
+    exit_i=int(x.index.get_loc(z['stop_exit_date']));entry=z['entry'];stop=z['stop'];anchor=z['anchor'];p=z['pivot'];cap=z['cap'];after=x.iloc[exit_i+1:end+1]
+    recovery=after.Close.ge(entry);out=dict(recovery_sessions=len(after),recovered_entry=bool(recovery.any()) if len(after) else None,recovery_days=int(np.flatnonzero(recovery.to_numpy())[0]+1) if recovery.any() else np.nan,post_stop_high_pct=100*(after.High.max()/entry-1) if len(after) else np.nan,post_stop_low_pct=100*(after.Low.min()/entry-1) if len(after) else np.nan,reentry_result='再購入なし',reentry_date=pd.NaT,reentry_return_pct=np.nan)
+    if not z['strict'] or z['rule']==V9_STOP_RULES[-1]:return out
+    for j in range(exit_i+3,min(exit_i+10,end-1)+1):
+        # Confirmed pivot at j-2, then wait for a later bullish confirmation.
+        k=j-2
+        if k<=exit_i or k<2:continue
+        lows=x.Low.iloc[k-2:k+3].to_numpy(float);v=f.iloc[k];low=lows[2]
+        if not (low<min(lows[0],lows[1],lows[3],lows[4]) and low>=anchor and np.isfinite(v.vr20) and v.vr20<=.8):continue
+        for t in range(j+1,min(exit_i+10,end-1)+1):
+            bar=x.iloc[t];prev=x.iloc[t-1];rr=f.iloc[t]
+            new=low*.995
+            if z['rule']==V9_STOP_RULES[1]:new=min(new,low-.5*rr.atr)
+            if z['rule']==V9_STOP_RULES[2]:new=min(new,low-rr.atr)
+            if x.Low.iloc[k+1:t+1].min()<low or new<=stop:break
+            if not (bar.Close>max(p,prev.High,bar.Open) and rr.vr20>=1.2):continue
+            g=gate_fn(x,f,b,t);req=V7_STRICT+(('TT7',) if z['method']==PROCESS_METHODS[3] else ())
+            vals=[rr.ma50,rr.week30,rr.week_cloud,rr.day_cloud];floor=max(vals) if np.isfinite(vals).all() else np.nan
+            zz=dict(z,lower=max(p,floor) if np.isfinite(floor) else np.nan,close=bar.Close,atr=rr.atr,gate_ok=all(g.get(key) is True for key in req))
+            _,_,why=process9_check(zz,new,z['rule'],float(x.Open.iloc[t+1]))
+            if why!='仮想約定':continue
+            a=process8_outcome(x,f,t,new,cost,adverse,h=end-t)
+            if not a.get('evaluated'):continue
+            return dict(out,reentry_result='再購入・仮想約定',reentry_date=a['entry_date'],reentry_signal=x.index[t],reentry_low_date=x.index[k],reentry_confirm_date=x.index[j],reentry_stop=new,reentry_return_pct=a['stop_return_pct'],combined_return_pct=100*((1+z['stop_return_pct']/100)*(1+a['stop_return_pct']/100)-1))
+    return out
+
+
+def process9_earn_exit(x,f,z,cost=10.):
+    """Matched early exit, conservative date-only schedule, no future publication.
+    Deadline is earnings date minus 3 calendar days; exit at first next open
+    when that open would be at/after deadline. If schedule arrived late, flag.
+    Unknown intervals are never called safe; compare only as research.
+    """
+    i=int(z['i']);end=i+20;entry=z['entry'];stop=z['stop'];ratio=(1-cost/10000)/(1+cost/10000)
+    if end>=len(x):return {}
+    known0=f.iloc[i].get('earn_known',False)==True;d0=f.iloc[i].get('earn_days',np.nan)
+    unknown=0
+    if not known0:return dict(earn_action='購入時予定不足',earn_return_pct=np.nan)
+    if not np.isfinite(d0) or d0<=5:return dict(earn_action='決算接近・購入見送り（研究）',earn_return_pct=np.nan)
+    for j in range(i+1,end+1):
+        bar=x.iloc[j];r=f.iloc[j-1];dt=x.index[j];known=r.get('earn_known',False)==True;ed=r.get('earn_date',pd.NaT)
+        if not known or pd.isna(ed):unknown+=1
+        # Known schedule only; exit at open before inspecting intraday data.
+        if bar.Open<=stop:return dict(earn_action='Stop窓開け',earn_return_pct=100*(bar.Open/entry*ratio-1),earn_unknown_days=unknown)
+        if known and pd.notna(ed) and dt>=pd.Timestamp(ed)-pd.Timedelta(days=3):
+            return dict(earn_action='決算前手仕舞い' if dt<pd.Timestamp(ed) else '決算前に間に合わず',earn_return_pct=100*(bar.Open/entry*ratio-1),earn_unknown_days=unknown)
+        if bar.Low<=stop:return dict(earn_action='Stop',earn_return_pct=100*(stop/entry*ratio-1),earn_unknown_days=unknown)
+    return dict(earn_action='20日終了' if not unknown else '20日終了・途中予定不足',earn_return_pct=100*(x.Close.iloc[end]/entry*ratio-1),earn_unknown_days=unknown)
+
+
+def process9_run(x,b,vol,sector,start,split,cost=10.,adverse=3.,earnings=None,ticker='',base=None):
+    r=base if base is not None else process8_run(x,b,vol,sector,start,split,cost,adverse,earnings,ticker);f=r['f'];sources=process9_sources(x,f,b,r,start);rows=[]
+    for z in sources.to_dict('records'):
+        i=z['i'];op=float(x.Open.iloc[i+1]) if i+1<len(x) else np.nan
+        for rule in V9_STOP_RULES:
+            stop=process9_geometry(z['anchor'],z['original_stop'],z['atr'],rule);lo,hi,why=process9_check(z,stop,rule,op)
+            a=process8_outcome(x,f,i,stop,cost,adverse)
+            row=dict(z,rule=rule,stop=stop,buy_lower=lo,buy_upper=hi,decision=why,**a)
+            row['stop_atr']=(op-stop)/z['atr'] if np.isfinite([op,stop,z['atr']]).all() and z['atr']>0 else np.nan
+            row['period']='後半・時系列比較' if z['date']>=pd.Timestamp(split) else '境界またぎ' if a.get('evaluated') and a.get('exit_date',pd.NaT)>=pd.Timestamp(split) else '前半・研究'
+            row['stop_distance_group']='不足' if not np.isfinite(row['stop_atr']) else '1ATR未満' if row['stop_atr']<1 else '1〜2ATR未満' if row['stop_atr']<2 else '2ATR以上'
+            rows.append(row)
+    audit=pd.DataFrame(rows);selected=[]
+    for k in ('return_pct','stop_return_pct','early_bad','atr_adverse','mae_pct','risk_pct'):
+        if k not in audit:audit[k]=np.nan
+    if len(audit):
+        for _,q in audit[(audit.decision=='仮想約定')&audit.evaluated.eq(True)].groupby(['source','rule']):
+            last=-1
+            for z in q.sort_values('i').to_dict('records'):
+                if z['i']<last:continue
+                last=z['i']+20;z.update(process9_recovery(x,f,b,z,cost,adverse));z.update(process9_earn_exit(x,f,z,cost));selected.append(z)
+    sel=pd.DataFrame(selected)
+    # Original v8 actual trades: matched descriptive stop-distance and recovery, no eligibility changes.
+    baseline=[]
+    for z in r['selected'].to_dict('records'):
+        i=int(z['i']);atr=f.iloc[i].atr;stop=z.get('stop',np.nan);op=z['entry'];d=(op-stop)/atr if np.isfinite([op,stop,atr]).all() and atr>0 else np.nan
+        zz=dict(z,source=z['mode'],rule='v8約定・実績対照',anchor=stop/(.985 if z['mode'].startswith(tuple(FIVE_METHODS[:2])) else .995),atr=atr,stop_atr=d,strict=False,stop_distance_group='不足' if not np.isfinite(d) else '1ATR未満' if d<1 else '1〜2ATR未満' if d<2 else '2ATR以上')
+        zz.update(process9_support(x,i,zz['anchor'],atr));zz.update(process9_recovery(x,f,b,zz,cost,adverse));baseline.append(zz)
+    return dict(base=r,sources=sources,audit=audit,selected=sel,baseline=pd.DataFrame(baseline))
+
+
+def process9_summary(audit,sel):
+    rows=[]
+    if audit.empty:return pd.DataFrame()
+    for (src,rule),g in audit.groupby(['source','rule'],sort=False):
+        q=sel[(sel.source==src)&(sel.rule==rule)] if len(sel) else sel;n=len(q)
+        ret=q.get('stop_return_pct',pd.Series(dtype=float));fixed=q.get('return_pct',pd.Series(dtype=float));stopped=q.get('stop_exit_reason',pd.Series(dtype=str)).str.startswith('Stop');rec=q.get('recovered_entry',pd.Series(dtype=object));rev=q.get('reentry_result',pd.Series(dtype=str));risk=q.get('risk_pct',pd.Series(dtype=float))
+        rows.append(dict(方式=src,Stop方式=rule,確認候補=len(g),始値成立=int(g.decision.eq('仮想約定').sum()),評価取引=n,**{'20日平均%':fixed.mean(),'Stop平均%':ret.mean(),'Stop最悪%':ret.min(),'Stop利益割合%':100*ret.gt(0).mean() if n else np.nan,'5日設定幅逆行率%':100*q.early_bad.astype(float).mean() if n else np.nan,'5日1ATR逆行率%':100*q.atr_adverse.dropna().astype(float).mean() if n else np.nan,'平均Stop距離ATR':q.stop_atr.mean() if n else np.nan,'Stop到達':int(stopped.sum()),'Stop後買値回復':int(rec.eq(True).sum()),'再購入':int(rev.eq('再購入・仮想約定').sum()),'想定損失5%超':int(risk.gt(5+1e-8).sum())}))
+    return pd.DataFrame(rows)
+
+
+def process9_groups(z):
+    rows=[]
+    if z.empty:return pd.DataFrame()
+    for (m,d),q in z.groupby(['source','stop_distance_group']):
+        stopped=q.stop_exit_reason.str.startswith('Stop');rec=q.get('recovered_entry',pd.Series(False,index=q.index)).eq(True)
+        rows.append(dict(方式=m,距離=d,件数=len(q),**{'20日平均%':q.return_pct.mean(),'Stop平均%':q.stop_return_pct.mean(),'Stop最悪%':q.stop_return_pct.min(),'5日逆行率%':100*q.early_bad.astype(float).mean(),'Stop到達数':int(stopped.sum()),'Stop後買値回復数':int(rec.sum()),'支持線接触回数平均':q.touches.mean()}))
+    return pd.DataFrame(rows)
+
+
+def process9_explain(z):
+    if not z.get('evaluated',False):return '20日評価未確定'
+    ret=z.get('stop_return_pct',np.nan);full=z.get('return_pct',np.nan);d=z.get('stop_atr',np.nan);notes=[]
+    if np.isfinite(d) and d<1:notes.append('Stop距離1ATR未満（通常値幅に対し近い）')
+    if z.get('early_bad')==True:notes.append('5日以内に設定逆行幅へ到達')
+    if z.get('atr_adverse')==True:notes.append('5日以内1ATR以上逆行')
+    if str(z.get('stop_exit_reason','')).startswith('Stop'):
+        if z.get('recovered_entry')==True:notes.append('Stop後に終値が買値を回復')
+        if full>0 and ret<0:notes.append('20日保有は利益・Stop適用は損失')
+        if full<ret:notes.append('Stop適用損益が20日保有を上回った')
+    if z.get('higher_low')==False:notes.append('直近確定安値の切り上げなし')
+    if z.get('market_up')==False:notes.append('市場上昇未成立')
+    if z.get('sector_up')==False:notes.append('業種上昇未成立または不足')
+    if z.get('effort_no_result')==True:notes.append('努力と結果の不一致')
+    return '／'.join(notes) or '特記条件なし（安全の保証ではない）'
+
+
+def process9_paired(audit):
+    """Same confirmation day and opening price; overlapping event sample, not portfolio."""
+    rows=[]
+    if audit.empty:return pd.DataFrame()
+    for src,g in audit.groupby('source'):
+        keys=['銘柄','i','setup_id'];base=g[g.rule==V9_STOP_RULES[0]].set_index(keys)
+        for rule in V9_STOP_RULES[1:]:
+            alt=g[g.rule==rule].set_index(keys);q=base[['decision','evaluated','stop_return_pct']].join(alt[['decision','evaluated','stop_return_pct']],lsuffix='_old',rsuffix='_new',how='inner')
+            a=q.decision_old.eq('仮想約定')&q.evaluated_old.eq(True);b=q.decision_new.eq('仮想約定')&q.evaluated_new.eq(True);both=q[a&b]
+            diff=both.stop_return_pct_new-both.stop_return_pct_old
+            rows.append(dict(方式=src,比較Stop=rule,共通確認=len(q),両方評価約定=len(both),従来のみ=int((a&~b).sum()),比較のみ=int((b&~a).sum()),**{'同日従来Stop平均%':both.stop_return_pct_old.mean(),'同日比較Stop平均%':both.stop_return_pct_new.mean(),'差（pp）':diff.mean(),'改善件数':int(diff.gt(1e-9).sum()),'悪化件数':int(diff.lt(-1e-9).sum())}))
+    return pd.DataFrame(rows)
+
+
+def process9_tables(store):
+    def concat(k):return pd.concat([r[k].assign(銘柄=t) for t,r in store.items()],ignore_index=True) if store else pd.DataFrame()
+    audit,sel,base=[concat(k) for k in ('audit','selected','baseline')]
+    reasons=[];missed=[];factors=[];earn=[]
+    if len(audit):
+        for (m,k,d),q in audit.groupby(['source','rule','decision']):
+            reasons.append(dict(方式=m,Stop方式=k,理由=d,候補数=len(q)))
+            z=q[q.evaluated.eq(True)]
+            if d!='仮想約定':missed.append(dict(方式=m,Stop方式=k,理由=d,評価件数=len(z),**{'仮想20日平均%':z.return_pct.mean(),'下落件数':int(z.return_pct.lt(0).sum()),'上昇件数':int(z.return_pct.gt(0).sum()),'5日逆行率%':100*z.early_bad.astype(float).mean()}))
+    for q in (base,sel):
+        if len(q):q['説明']=q.apply(lambda z:process9_explain(z.to_dict()),axis=1)
+    if len(base):
+        for m,g in base.groupby('source'):
+            for label,q in [('Stop利益',g[g.stop_return_pct>0]),('Stop損失・ゼロ',g[g.stop_return_pct<=0]),('5日逆行あり',g[g.early_bad.eq(True)]),('5日逆行なし',g[g.early_bad.eq(False)])]:
+                for k in ('stop_atr','risk_pct','touches','higher_low','stage_weeks','atr_pct','vr20','rs20_same','rs60_same','rs252_same','sector_ret20','sector_rs20','sector_cmf','cmf_signal','obv_signal','dist_active','market_up','sector_up','effort_no_result','upthrust','earn_near'):
+                    if k not in q:continue
+                    v=pd.to_numeric(q[k],errors='coerce').dropna();factors.append(dict(方式=m,結果=label,材料=k,件数=len(q),有効=len(v),平均=v.mean(),中央値=v.median()))
+    if len(sel) and 'earn_action' in sel:
+        for (m,k,a),q in sel.groupby(['source','rule','earn_action']):
+            matched=q[q.earn_return_pct.notna()];earn.append(dict(方式=m,Stop方式=k,決算対応=a,件数=len(q),比較可能=len(matched),**{'通常Stop平均%':matched.stop_return_pct.mean(),'決算対応平均%':matched.earn_return_pct.mean()}))
+    return dict(summary=process9_summary(audit,sel),paired=process9_paired(audit),baseline=base,selected=sel,audit=audit,groups=process9_groups(base),factors=pd.DataFrame(factors),reasons=pd.DataFrame(reasons),missed=pd.DataFrame(missed),earnings=pd.DataFrame(earn))
+
+
+def process9_report(tb,store,errors):
+    text='【先人5人・v9.0 Stop・騙し回避比較】\n対象：'+','.join(store)+'\n取得エラー：'+'／'.join(errors)
+    for k,title in [('summary','同じ確認候補からのStop比較'),('paired','同一判断日・両方約定した比較（重複あり）'),('groups','v8約定・Stop距離別'),('reasons','見送り理由'),('missed','見送り後の仮想成績'),('earnings','決算予定を利用した参考比較')]:
+        q=tb[k];text+='\n【'+title+'】\n'+(q.round(3).to_string(index=False,na_rep='不足') if len(q) else '候補・データなし')
+    cols=['銘柄','source','rule','date','entry','stop','stop_atr','risk_pct','return_pct','stop_return_pct','stop_exit_reason','recovered_entry','recovery_days','reentry_result','reentry_return_pct','combined_return_pct','説明']
+    for k,title in [('baseline','v8約定の事例'),('selected','v9比較約定の事例')]:
+        q=tb[k];q=q.sort_values('stop_return_pct').head(30) if len(q) else q;text+='\n【'+title+'】\n'+(q.reindex(columns=cols).round(3).to_string(index=False,na_rep='不足') if len(q) else '候補・データなし')
+    return text+'\n同じv8確認候補を固定した比較。Stop別に形成過程を再実行するものではない。旧A/Iに厳選環境を追加して比較。5%制限なしは研究専用。始値同値約定仮定、費用片道設定、滑り・税為替なし。回復はStop翌足から元の20日終了まで。再購入は同じ期間内の別仮想取引、資産全体成績ではない。決算CSVは公表翌日以降に利用、欠損は不足。決算退出は3暦日前を目安とする次始値、休場等で遅れる可能性あり。'
+
+
+def process9_app(st):
+    st.title('先人5人・騙し回避と適正Stop研究 v9.0')
+    st.caption('購入後の方向・購入時期・損失管理を分離。v8の確認候補を共通の起点として比較する研究用プログラム。')
+    with st.sidebar:
+        names=st.text_input('米国株（最大8銘柄、カンマ区切り）','WMT')
+        asof=st.date_input('分析日（確定日足）',date.today()-timedelta(days=1),max_value=date.today())
+        years=st.selectbox('過去検証年数',[3,5,8],index=1);hold=st.selectbox('後半の時系列比較年数',[1,2],index=1)
+        bench=st.text_input('市場指数','^GSPC').strip().upper();vb=st.text_input('市場出来高代理','SPY').strip().upper()
+        mapping=st.text_input('業種ETF指定・修正（例 WMT:XLP,NVDA:XLK）','')
+        cost=st.number_input('片道コスト bp',0.,100.,10.);adverse=st.number_input('5日内逆行基準%',.1,20.,3.)
+        calendar=st.file_uploader('決算予定の公表日付きCSV（任意）',type=['csv'])
+    st.info('厳選方式では価格・週足・日足・市場・業種等の条件と想定損失5%以内を維持。5%制限なし・形状のみは参考研究。')
+    if st.button('v9.0 Stop・騙し回避を比較',type='primary'):
+        try:
+            tickers=list(dict.fromkeys(t.strip().upper() for t in names.split(',') if t.strip()))
+            if not 1<=len(tickers)<=8 or any('.' in t or '^' in t or t.endswith('-USD') for t in tickers):raise ValueError('米国株を1〜8銘柄指定してください。')
+            smap=V7_SECTORS.copy()
+            for pair in mapping.split(','):
+                if not pair.strip():continue
+                t,etf=map(lambda a:a.strip().upper(),pair.split(':',1))
+                if etf not in V7_ETFS:raise ValueError('業種はXLシリーズ11 ETFを指定してください。')
+                smap[t]=etf
+            if not bench or not vb:raise ValueError('市場指数と出来高代理を指定してください。')
+            start=(pd.Timestamp(asof)-pd.DateOffset(years=years)).date();split=(pd.Timestamp(asof)-pd.DateOffset(years=hold)).date();fetch=start-timedelta(days=850);end=asof+timedelta(days=1)
+            raw=pd.read_csv(calendar) if calendar is not None else None;cache={};store={};errors=[];prices={}
+            def get(t):
+                if t not in cache:cache[t]=download_data(t,start=fetch,end=end).loc[:pd.Timestamp(asof)]
+                return cache[t]
+            b=get(bench);vol=get(vb)
+            for t in tickers:
+                try:
+                    with st.spinner(t+'：v8監視・Stop比較・再購入を計算中'):
+                        x=prepare_indicators(get(t));etf=smap.get(t);sector=None
+                        if etf:
+                            try:sector=get(etf)
+                            except Exception as exc:errors.append(t+' 業種不足：'+str(exc))
+                        if len(x)<61 or x.index[-1]<pd.Timestamp(start):raise ValueError('日足不足')
+                        store[t]=process9_run(x,b,vol,sector,start,split,cost,adverse,raw,t);prices[t]=x
+                except Exception as exc:errors.append(t+'：'+str(exc))
+            st.session_state['v9_results']=(store,prices,errors,start,asof,cost,adverse)
+        except Exception as exc:st.error(str(exc));return
+    if 'v9_results' not in st.session_state:return
+    store,prices,errors,start,asof,cost,adverse=st.session_state['v9_results']
+    for err in errors:st.warning(err)
+    if not store:return
+    st.caption(f'実行済み {start}〜{asof}・片道{cost}bp・逆行{adverse}%／設定変更後は再実行。対象 {len(store)}銘柄。')
+    tb=process9_tables(store)
+    st.subheader('① 従来v8.0の成績（対照）');st.dataframe(process8_pool({t:{'r':v['base']} for t,v in store.items()}).round(3),hide_index=True)
+    st.subheader('② 同じ確認候補に対するStop比較')
+    st.caption('比較対象はv8の翌始値方式の初回確認と旧A/IのGO。旧A/Iにも厳選環境を追加。支持線-ATR方式では元のStopより狭くしない。各方式の20日重複除外を独立計算。確認候補0件の方式は表に出ません。')
+    st.dataframe(tb['summary'].round(3),hide_index=True)
+    st.caption('同一日に両方約定した候補でStop差を確認（候補が重なるため独立取引ではない）。')
+    st.dataframe(tb['paired'].round(3),hide_index=True)
+    st.subheader('③ 通常値幅とStop距離・回復');st.dataframe(tb['groups'].round(3),hide_index=True)
+    t=st.selectbox('詳細銘柄',list(store));r=store[t];x=prices[t];f=r['base']['f'];now=f.iloc[-1]
+    st.subheader('④ 現在の監視・購入可能範囲')
+    st.write(f'分析最終日 {x.index[-1].date()}／終値 {fmt(x.Close.iloc[-1])}／ATR {fmt(now.atr)}／週足 {now.stage6}／市場上昇 {fmt(now.market_up)}／業種上昇 {fmt(now.sector_up)}')
+    cur=r['base']['daily'];cur=cur[(cur.date==x.index[-1])&(cur.context==V8_CONTEXTS[1])&(cur.policy==V8_POLICIES[3])]
+    st.dataframe(cur.reindex(columns=['method','state','reason','pivot','support','new_support','stop','lower','risk_cap','remaining']).round(3),hide_index=True)
+    levels=[]
+    for z in cur.to_dict('records'):
+        stop=z['stop'];anchor=stop/.995 if np.isfinite(stop) else np.nan
+        for rule in V9_STOP_RULES[:-1]:
+            s=process9_geometry(anchor,stop,now.atr,rule);lo=z['lower'];cap=z['cap'];hi=min(cap,s/.95) if np.isfinite([cap,s]).all() else np.nan
+            if rule==V9_STOP_RULES[3] and np.isfinite([lo,s,now.atr]).all():lo=max(lo,s+now.atr)
+            levels.append(dict(方式=z['method'],Stop方式=rule,支持安値代理=anchor,Stop=s,下限=lo,上限=hi,範囲成立=bool(np.isfinite([lo,hi]).all() and hi>lo),**{'現在値からStopのATR距離':(x.Close.iloc[-1]-s)/now.atr if np.isfinite([s,now.atr]).all() and now.atr>0 else np.nan}))
+    st.caption('監視中の価格診断のみ。反発確認・環境成立・翌始値確認が別途必要です。');st.dataframe(pd.DataFrame(levels).round(3),hide_index=True)
+    st.subheader('⑤ 購入前の特徴・失敗事例の説明');st.dataframe(tb['factors'].round(3),hide_index=True)
+    which=st.radio('事例の種類',['v8約定対照','v9比較約定'],horizontal=True);cases=tb['baseline' if which=='v8約定対照' else 'selected'];cases=cases[cases.銘柄==t] if len(cases) else cases
+    if len(cases):
+        cols=['source','rule','date','entry','stop','stop_atr','risk_pct','return_pct','stop_return_pct','recovered_entry','reentry_result','reentry_return_pct','説明']
+        st.dataframe(cases.reindex(columns=cols).round(3),hide_index=True)
+        cases=cases.reset_index(drop=True);pick=st.selectbox('事例チャート（事後確認）',list(cases.index),format_func=lambda k:str(cases.loc[k,'date'].date())+' '+cases.loc[k,'source']+' '+cases.loc[k,'rule']);z=cases.loc[pick];i=int(z.i);q=x.iloc[max(0,i-60):i+21]
+        import plotly.graph_objects as go
+        fig=go.Figure(go.Candlestick(x=q.index,open=q.Open,high=q.High,low=q.Low,close=q.Close,increasing_line_color='#dc2626',decreasing_line_color='#15803d',name=t))
+        for k,col in [('SMA20','#d97706'),('SMA50','#2563eb'),('SMA200','#7c3aed')]:fig.add_scatter(x=q.index,y=q[k],name=k,line=dict(color=col))
+        for k,col in [('entry','#2563eb'),('stop','#15803d'),('anchor','#64748b')]:
+            if np.isfinite(z.get(k,np.nan)):fig.add_scatter(x=q.index,y=[z[k]]*len(q),name=k,line=dict(color=col,dash='dot'))
+        for k,col in [('entry_date','#dc2626'),('stop_exit_date','#15803d'),('reentry_date','#d97706')]:
+            if pd.notna(z.get(k,pd.NaT)):fig.add_vline(x=pd.Timestamp(z[k]).timestamp()*1000,line_color=col,line_dash='dot')
+        fig.update_layout(template='plotly_white',font=dict(color='black'),height=520,xaxis_rangeslider_visible=False,title='事後確認・判断日以降の情報は当時未知');st.plotly_chart(fig,use_container_width=True);st.write(z['説明'])
+    else:st.info('この銘柄に評価済み事例はありません。')
+    st.subheader('⑥ 見送り判断・事後評価');st.dataframe(tb['reasons'],hide_index=True);st.dataframe(tb['missed'].round(3),hide_index=True)
+    st.subheader('⑦ 決算前利益保護（公表日付きCSV・参考）');st.dataframe(tb['earnings'].round(3),hide_index=True)
+    st.caption('再購入はStop翌日以降の新しい確定安値と再反発を待つ。同じ元の20日窓内で最大1回、独立した仮想比較。決算前退出は3暦日前を目安とした次始値で、予定不足・遅れは別記録。実注文・口座運用なし。')
+    report=process9_report(tb,store,errors);st.subheader('相談用レポート');st.code(report,language=None);st.download_button('v9相談レポート保存',report,'v9_report.txt')
+    for k,q in tb.items():st.download_button('全銘柄 '+k+' CSV',q.to_csv(index=False).encode('utf-8-sig'),'v9_'+k+'.csv',key='v9dl_'+k)
+
+
+def app():
+    import streamlit as st
+    st.set_page_config(page_title='先人5人・騙し回避と適正Stop研究 v9.0',layout='wide')
+    choice=st.sidebar.radio('研究プログラム選択',['騙し回避・適正Stop研究 v9.0','売買過程追跡 v8.0','売買過程追跡 v7.0','売買過程追跡 v6.0','先人5人統合研究 v5.0','先人の売買法研究 v4.0','従来の谷線押し目 v3.0'])
+    if 'v9.0' in choice:process9_app(st)
+    elif 'v8.0' in choice:process8_app(st)
+    elif 'v7.0' in choice:process7_app(st)
+    elif 'v6.0' in choice:process6_app(st)
+    elif 'v5.0' in choice:five_app(st)
+    elif 'v4.0' in choice:masters_app(st)
+    else:legacy_app()
+
 if __name__=='__main__':app()
