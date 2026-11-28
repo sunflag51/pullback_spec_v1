@@ -4,7 +4,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-VERSION = '指定条件再現版 v1.0'
+VERSION = '指定条件改善版 v2.0'
 OHLCV = ['Open','High','Low','Close','Volume']
 
 @dataclass(frozen=True)
@@ -221,7 +221,8 @@ def display_result(st, x, benchmark, r, ticker, bench):
     a,b,c=st.columns(3); a.metric('終値',fmt(r['close'])); b.metric('谷線乖離%',fmt(r['valley_gap_pct'])); c.metric('逆指値目安',fmt(r['stop']))
     st.dataframe(pd.DataFrame([{'項目':k,'成立':v} for k,v in (r['stage_checks']|r['rebound_checks']).items()]),hide_index=True)
     st.dataframe(pd.DataFrame([{'項目':k,'点数':v} for k,v in r['score_parts'].items()]),hide_index=True)
-    st.write('需給・RS：', {k:fmt(r[k]) for k in ['in_high_zone','is_high_squeeze','heavy_dist_bars','light_upper_wicks','cmf','cmf_delta10','obv_norm','obv_peak_drop','mfi','rs_change_pct','rs_rebound_pct','is_strong','is_rebounding','is_confirmed_danger']})
+    st.write('需給・RS（原仕様の警戒フラグを含む）：', {k:fmt(r[k]) for k in ['in_high_zone','is_high_squeeze','heavy_dist_bars','light_upper_wicks','cmf','cmf_delta10','obv_norm','obv_peak_drop','mfi','rs_change_pct','rs_rebound_pct','is_strong','is_rebounding','is_confirmed_danger']})
+    if 'warning_level' in r: st.write('警戒段階：'+r['warning_level']); st.caption('スコアの需給減点は原仕様を維持しています。')
     if r['minor_notes']: st.write('経過観察：'+' / '.join(r['minor_notes']))
     if r['rs_last_date']!=r['date']: st.warning('RSは共通日付の最終値です。銘柄の最終日とは異なります。')
     st.caption('POCは出来高最大日の終値であり、価格帯別出来高のPOCではありません。')
@@ -239,6 +240,149 @@ def display_result(st, x, benchmark, r, ticker, bench):
     fig.update_layout(template='plotly_white',height=760,xaxis_rangeslider_visible=False,margin=dict(l=20,r=20,t=25,b=25),legend=dict(orientation='h',y=-.08),font=dict(color='black'))
     st.plotly_chart(fig,use_container_width=True)
     st.caption('水平線は選択日の値。過去の日々の判定線ではありません。')
+
+# v2: all comparisons use the same information available at the signal close.
+MODES = ('A 原仕様','B 前日までの35本谷線','C 確定押し安値','D 警戒段階化','E 確定押し安値＋警戒段階化')
+
+def prior_supports(x, s=Settings()):
+    """Support known before today's bar; latest pivot, never select based on today's close."""
+    b=x.iloc[:-1].tail(s.box_lookback)
+    if len(b)<s.box_lookback: raise ValueError('前日までのボックス不足')
+    floor=float(b.Low.min()); floor_date=str(b.Low.idxmin().date())
+    lows=b.Low.to_numpy(); piv=[]
+    for j in range(2,len(b)-2):
+        if lows[j]<min(lows[j-2:j]) and lows[j]<min(lows[j+1:j+3]):
+            piv.append(j)
+    j=piv[-1] if piv else None
+    return dict(prior_floor=floor,prior_floor_date=floor_date,
+        pivot=float(lows[j]) if j is not None else floor,
+        pivot_date=str(b.index[j].date()) if j is not None else floor_date,
+        pivot_confirm_date=str(b.index[j+2].date()) if j is not None else 'なし',
+        pivot_kind='確定押し安値（左右2本）' if j is not None else '前日までの最安値（代用）')
+
+def evaluate_v2(x, benchmark, s=Settings(), base=None):
+    # For reproducible A, use original inclusive box in all comparisons.
+    from dataclasses import replace
+    s=replace(s,previous_box=False)
+    a=evaluate_pullback(x,benchmark,s) if base is None else base
+    p=prior_supports(x,s); close=a['close']; floor=p['prior_floor']; pivot=p['pivot']
+    prior5=float(x.Close.iloc[-6:-1].min())
+    below20=bool(close<a['sma20']); below5=bool(close<prior5)
+    price_confirm=below20 and below5
+    floor_break=close<floor
+    raw=a['is_confirmed_danger']
+    # Keep all original confirmed warnings as no-buy, even when price confirmation is absent.
+    common=dict(**p,prior5_close_low=prior5,below20=below20,below_prior5=below5,
+        price_confirm=price_confirm,floor_break=floor_break,raw_danger=raw,
+        raw_danger_reason=' / '.join(a['danger_reasons']) or 'なし')
+    out={}
+    for j,mode in enumerate(MODES):
+        r=dict(a); r.update(common); r['mode']=mode
+        support=a['valley'] if j in (0,3) else floor if j==1 else pivot
+        source='当日含む最安値' if j in (0,3) else '前日までの最安値' if j==1 else p['pivot_kind']
+        gap=(close-support)/support*100; cap=support*(1+s.valley_tolerance_pct/100)
+        r.update(valley=support,support_source=source,valley_gap_pct=gap,buy_cap=cap,
+                 stop=support*(1-s.stop_buffer_pct/100),broken_valley=close<support,
+                 in_mid_air=gap>s.valley_tolerance_pct,
+                 price_range_conflict=cap<=a['sma50'])
+        if j==0:
+            level='原仕様DANGER' if a['signal']=='DANGER' else '原仕様警戒なし'
+        else:
+            # B/C isolate the support change. D/E require structural evidence for DANGER.
+            structural=(j==4 and (floor_break or (close<pivot and close<a['sma50'])))
+            if j in (1,2):
+                danger=raw or close<support; watch=False
+                level='原仕様需給警戒／支持割れ' if danger else '警戒なし'
+            else:
+                danger=structural or (raw and price_confirm)
+                watch=not danger and (raw or (j==4 and close<pivot))
+                level='支持構造崩れ' if structural else '需給悪化＋価格確認' if danger else '需給・支持警戒（購入待機）' if watch else '軽度観察' if a['minor_notes'] else '警戒なし'
+            reasons=[]
+            if danger: reasons.append(level)
+            else:
+                if watch: reasons.append(level)
+                if not a['is_stage2']: reasons.append('第2ステージ未定着')
+                if close<support: reasons.append('選択支持線割れ')
+                if gap>s.valley_tolerance_pct: reasons.append('支持線からの乖離超過')
+                if not a['has_rebound']: reasons.append('反発サインなし')
+                if r['price_range_conflict']: reasons.append('現在の支持線上限と50日線が両立しない')
+            r['signal']='DANGER' if danger else 'WAIT' if reasons else 'GO'
+            r['reasons']=reasons or ['研究用GO条件成立']
+            # Original score remains comparable; recompute support points only. Raw demand penalty retained.
+            pts=dict(a['score_parts']); pts['谷線乖離']=20 if 0<=gap<=s.valley_tolerance_pct else 10 if s.valley_tolerance_pct<gap<=2*s.valley_tolerance_pct else 0
+            r['score_parts']=pts; r['score']=int(np.clip(sum(pts.values()),0,100))
+        r['warning_level']=level; out[mode]=r
+    return out
+
+def history_v2(x, benchmark, s, start):
+    rows=[]
+    for i in range(max(60,s.box_lookback+1)-1,len(x)):
+        if x.index[i]<pd.Timestamp(start): continue
+        for mode,r in evaluate_v2(x.iloc[:i+1],benchmark,s).items():
+            rows.append({k:v for k,v in r.items() if not isinstance(v,(list,dict))}|{'i':i,'理由':' / '.join(r['reasons'])})
+    return pd.DataFrame(rows)
+
+def events_v2(x, hist, cost=10., adverse=3., transitions=False):
+    if hist.empty: return pd.DataFrame()
+    items=[]
+    for mode,g in hist.groupby('mode',sort=False):
+        e=study_events(x,g,cost_bp=cost,adverse_pct=adverse,transitions_only=transitions)
+        if e.empty: continue
+        cols=['date','warning_level','raw_danger','raw_danger_reason','floor_break','price_confirm','support_source','buy_cap','valley','sma50']
+        e=e.merge(g[cols],on='date',validate='many_to_one'); e['mode']=mode
+        # Only a fixed price range from the signal date; no same-day high/low used for entry.
+        e['open_eligible']=(e.signal.eq('GO') & (e.entry>=e.valley) & (e.entry<=e.buy_cap) & (e.entry>e.sma50) & (e.entry>e.stop))
+        items.append(e)
+    return pd.concat(items,ignore_index=True) if items else pd.DataFrame()
+
+def compact_stats(g):
+    return {'件数':len(g),'平均損益%':g.return_pct.mean(),'利益割合%':100*g.return_pct.gt(0).mean(),
+            '5本内逆行率%':100*g.early_bad.mean(),'平均最大逆行%':g.mae_pct.mean(),'最悪逆行%':g.mae_pct.min()}
+
+def diagnostics_v2(hist,e):
+    if hist.empty or e.empty: return {k:pd.DataFrame() for k in ['判定別','GO始値確認','警戒原因','新旧GO比較','Stop明細','スコア別']}
+    summary=[]; guard=[]; warnings=[]; compare=[]; scores=[]
+    for (m,h),g in e.groupby(['mode','horizon'],sort=False):
+        for sig in ['GO','WAIT','DANGER']:
+            gg=g[g.signal==sig]; vv=gg[gg.stop_valid]
+            summary.append({'方式':m,'保有本数':h,'判定':sig,**compact_stats(gg),'Stop評価件数':len(vv),'Stop到達率%':100*vv.stop_hit.astype(float).mean(),'Stopなし同一件平均%':vv.return_pct.mean(),'Stopあり平均%':vv.stop_return_pct.mean()})
+        go=g[g.signal=='GO']
+        for label,gg in [('全GO（比較用）',go),('翌始値条件成立',go[go.open_eligible]),('翌始値見送り',go[~go.open_eligible])]:
+            guard.append({'方式':m,'保有本数':h,'区分':label,**compact_stats(gg)})
+        if h==20:
+            # Disjoint exact cause combinations; same date may appear in different modes.
+            w=g[g.raw_danger | g.signal.eq('DANGER')]
+            for (level,cause),gg in w.groupby(['warning_level','raw_danger_reason']):
+                warnings.append({'方式':m,'警戒段階':level,'元の需給警戒理由':cause,**compact_stats(gg)})
+            for band,gg in g.groupby(pd.cut(g.score,[-1,39,59,79,100],labels=['0–39','40–59','60–79','80–100']),observed=True):
+                scores.append({'方式':m,'点数':str(band),**compact_stats(gg)})
+    # Matched days use all daily signals, even if transition-only event mode omits a mode's day.
+    # Caller supplies full daily events for paired comparisons; no filtering by future performance.
+    wide=hist.pivot(index='date',columns='mode',values='signal')
+    base=e[(e['mode']==MODES[0]) & (e.horizon==20)].set_index('date')
+    for m in MODES[1:]:
+        for label,mask in [('共通GO',(wide[MODES[0]]=='GO')&(wide[m]=='GO')),('新方式だけGO',(wide[MODES[0]]!='GO')&(wide[m]=='GO')),('原仕様だけGO',(wide[MODES[0]]=='GO')&(wide[m]!='GO')),('両方非GO',(wide[MODES[0]]!='GO')&(wide[m]!='GO'))]:
+            gg=base.loc[base.index.intersection(wide.index[mask])]; compare.append({'方式':m,'区分':label,**compact_stats(gg)})
+    stop=e[(e.horizon==20)&e.stop_valid&e.stop_hit.eq(True)].copy()
+    stop['Stopによる損益差pt']=stop.stop_return_pct-stop.return_pct
+    return {'判定別':pd.DataFrame(summary),'GO始値確認':pd.DataFrame(guard),'警戒原因':pd.DataFrame(warnings),'新旧GO比較':pd.DataFrame(compare),'Stop明細':stop[['mode','date','entry','stop','stop_day','return_pct','stop_return_pct','Stopによる損益差pt']], 'スコア別':pd.DataFrame(scores)}
+
+def nonoverlap_go(x,hist,cost,adverse):
+    """Fixed 20-bar nonoverlapping GO events, no stop, next-open guard required."""
+    rows=[]
+    for mode,g in hist.groupby('mode',sort=False):
+        selected=[]; end=-1
+        for r in g.itertuples(index=False):
+            i=int(r.i)
+            if r.signal!='GO' or i<end or i+20>=len(x): continue
+            op=float(x.Open.iloc[i+1])
+            if not (r.valley<=op<=r.buy_cap and op>r.sma50 and op>r.stop): continue
+            selected.append(i); end=i+20
+        ev=study_events(x,g[g.i.isin(selected)],horizons=(20,),cost_bp=cost,adverse_pct=adverse)
+        if ev.empty: ev=pd.DataFrame(columns=['return_pct','early_bad','mae_pct'])
+        rows.append({'方式':mode,**compact_stats(ev)})
+    return pd.DataFrame(rows)
+
 
 def app():
     import streamlit as st
@@ -259,12 +403,14 @@ def app():
             rb=st.number_input('RS反発%',min_value=0.0,value=1.0)
             buf=st.number_input('Stop余裕%',min_value=0.0,max_value=20.0,value=1.5)
             tol=st.number_input('谷線許容乖離%',min_value=0.1,value=5.0)
-            prev=st.checkbox('比較研究：ボックスに当日を含めない',value=False)
+            prev=False
+            st.caption('Aは原仕様（当日含む）。B〜Eは自動比較します。')
+        selected=st.selectbox('チャート表示方式',MODES,index=4)
         cost=st.number_input('片道コスト bp',min_value=0.0,max_value=100.0,value=10.0)
         adverse=st.number_input('5本内逆行の基準%',min_value=0.1,value=3.0)
         transitions=st.checkbox('判定が変わった日だけ事後評価',value=False)
     s=Settings(int(box),float(high),float(sq),int(wick),int(rp),float(rb),float(buf),float(tol),prev)
-    st.info('原仕様：日足だけの第2ステージです。週足・雲・所属セクター・決算は必須条件に含まれません。GOは研究用判定であり、購入指示ではありません。')
+    st.info('原仕様のGOをAとして保存し、支持線と警戒段階をB〜Eで比較。日足のみの研究で、週足・雲・セクター・決算は未反映。GOは購入指示ではありません。')
     if not prev: st.warning('当日を含む谷線は当日の終値を下回るか同値です。正常OHLCでは谷線割れDANGERは成立しません。')
     st.caption('日付は各市場の現地日付。分析日の日足が確定済みであることを確認してください。短縮取引・取引時間差・為替補正なし。')
     if not ticker: st.stop()
@@ -283,19 +429,37 @@ def app():
                 bench_data=pd.DataFrame({'Close':pd.Series(dtype=float)},index=pd.DatetimeIndex([]))
             x=prepare_indicators(stock); r=evaluate_pullback(x,bench_data,s)
         st.write(f'有効データ {len(x)}本／最終日 {r["date"]}／ベンチマーク共通最終日 {r["rs_last_date"]}')
-        display_result(st,x,bench_data,r,ticker,bench)
+        variants=evaluate_v2(x,bench_data,s,base=r)
+        st.subheader('現在の新旧比較（すべて研究用）')
+        st.dataframe(pd.DataFrame([{'方式':m,'判定':v['signal'],'支持線':v['valley'],'支持線種類':v['support_source'],'乖離%':v['valley_gap_pct'],'買値上限':v['buy_cap'],'Stop':v['stop'],'警戒':v['warning_level'],'価格範囲矛盾':v['price_range_conflict'],'理由':' / '.join(v['reasons'])} for m,v in variants.items()]),hide_index=True,use_container_width=True)
+        st.caption('確定押し安値は前日までの範囲で左右2本を使い、最新のものを採用。割れた支持線を当日の値で選び直しません。山線・POCは全方式で原仕様（当日含む）を維持します。')
+        st.write('前日までの谷線',fmt(variants[MODES[4]]['prior_floor']),'確定押し安値',fmt(variants[MODES[4]]['pivot']),'確定日',variants[MODES[4]]['pivot_confirm_date'])
+        display_result(st,x,bench_data,variants[selected],ticker,bench)
         report=f'【{VERSION}】{ticker}／{bench}／{r["date"]}\n設定 {s}\n'+ '\n'.join(f'{k}: {fmt(v)}' for k,v in r.items())
+        report+='\n【現在の方式別判定】\n'+ '\n'.join(f"{m}: {v['signal']} / 支持線 {v['valley']:.3f} / 上限 {v['buy_cap']:.3f} / {v['warning_level']} / {' / '.join(v['reasons'])}" for m,v in variants.items())
         if mode.startswith('過去'):
             with st.spinner('過去の各日を時点別に検証中'):
-                hist=signal_history(x,bench_data,s,start=begin); ev=study_events(x,hist,cost_bp=cost,adverse_pct=adverse,transitions_only=transitions); summ=summarize_events(ev)
-            st.subheader('過去検証：同じ保有期間のGO・WAIT・DANGER比較')
-            st.caption('判定日終値→翌本始値で仮想買付→判定から5/10/20本後の終値。候補は重複し得る独立イベントで、資産曲線ではありません。期末不足は除外。')
-            st.write('判定日数',hist.signal.value_counts().to_dict() if len(hist) else {})
-            st.dataframe(summ,hide_index=True,use_container_width=True)
-            st.caption('StopはGOのみ、買付始値より下にある場合に評価。窓開けは始値、日中到達はStop価格。早期逆行はStopなしの共通期間。')
-            st.download_button('日別判定CSV',hist.to_csv(index=False).encode('utf-8-sig'),'signals.csv','text/csv')
-            st.download_button('事後検証CSV',ev.to_csv(index=False).encode('utf-8-sig'),'events.csv','text/csv')
-            report+='\n【過去検証】'+f'{begin}〜{asof}／片道{cost}bp／逆行{adverse}%／転換日限定{transitions}\n'+str(hist.signal.value_counts().to_dict() if len(hist) else {})+'\n'+summ.to_string(index=False)
+                hist=history_v2(x,bench_data,s,begin)
+                ev=events_v2(x,hist,cost,adverse)
+                tables=diagnostics_v2(hist,ev)
+                counts=pd.crosstab(hist['mode'],hist.signal).reindex(index=MODES,columns=['GO','WAIT','DANGER'],fill_value=0)
+                nonoverlap=nonoverlap_go(x,hist,cost,adverse)
+            st.subheader('5方式の判定日数'); st.dataframe(counts)
+            st.caption('全営業日の同一日比較。翌始値から5・10・20本後の終値、片道費用込み。重複あり。')
+            report+=f'\n【過去検証】{begin}〜{asof}／片道{cost}bp／5本内逆行{adverse}%\n'+counts.to_string()
+            for name,tab in tables.items():
+                st.subheader(name); st.dataframe(tab.round(3),hide_index=True,use_container_width=True)
+                report+='\n【'+name+'】\n'+(tab.round(3).to_string(index=False,na_rep='不足') if len(tab) else '該当なし')
+            st.subheader('重複しないGO・20本固定保有（翌始値条件成立のみ）'); st.dataframe(nonoverlap.round(3),hide_index=True)
+            report+='\n【重複なしGO】\n'+nonoverlap.round(3).to_string(index=False,na_rep='不足')
+            if transitions:
+                tr=events_v2(x,hist,cost,adverse,True)
+                st.subheader('補足：判定転換日のみ'); ts=diagnostics_v2(hist,tr)['判定別']; st.dataframe(ts.round(3),hide_index=True)
+                report+='\n【転換日のみ】\n'+ts.round(3).to_string(index=False,na_rep='不足')
+            st.caption('警戒段階化では旧需給DANGERが価格未確認ならWAIT。買付は許可しません。価格確認は20日線未満かつ直前5本の最低終値未満。Eは前日までのボックス割れ、または押し安値と50日線の同時割れもDANGER。Stop明細はGOのうち有効なStop到達例、翌始値制限前の研究です。')
+            st.download_button('日別判定CSV',hist.to_csv(index=False).encode('utf-8-sig'),'signals_v2.csv','text/csv')
+            st.download_button('事後検証CSV',ev.to_csv(index=False).encode('utf-8-sig'),'events_v2.csv','text/csv')
+            report+='\n研究用。週足・所属業種・決算未反映。候補重複あり、重複なしは別集計。資産運用・実約定・税為替なし。'
         st.subheader('ChatGPT相談用レポート'); st.code(report,language=None); st.download_button('レポート保存',report,'report.txt')
     except Exception as e:
         st.error(f'実行できませんでした：{e}'); st.caption('銘柄コード、データ取得先、分析日を確認してください。')
