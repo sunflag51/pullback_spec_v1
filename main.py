@@ -1442,4 +1442,294 @@ def app():
     elif choice.startswith('先人'):masters_app(st)
     else:legacy_app()
 
+
+# v7: frozen original geometry, separate confirmed retest geometry, independent research gates.
+V7_SECTORS={'WMT':'XLP','COST':'XLP','NVDA':'XLK','MSFT':'XLK','GOOG':'XLC','GOOGL':'XLC','AMZN':'XLY','JPM':'XLF','XOM':'XLE'}
+V7_ETFS=('XLB','XLC','XLE','XLF','XLI','XLK','XLP','XLRE','XLU','XLV','XLY')
+V7_VARIANTS=('形状価格・固定Stop','形状価格・再確認Stop','上昇環境・再確認Stop','厳選・市場警戒参考','厳選・市場警戒必須','厳選・RS60必須','厳選・固定Stop対照')
+V7_CORE=('週足上昇・雲','日足雲','50日線上','市場上昇','突破失敗なし','短期価格悪化なし')
+V7_STRICT=V7_CORE+('業種上昇','努力結果警戒なし','旧需給警戒なし')
+
+def process7_features(x,b,vol,sector=None):
+    f=process6_features(x,b,vol)
+    # Same relative-return formula and same endpoint for each horizon; no forward filling.
+    rs=(x.Close/b.Close.reindex(x.index)).dropna()
+    for n in (20,60,252):f[f'rs{n}_same']=(rs/rs.shift(n)-1)*100
+    f['rs_recover5']=(rs/rs.shift(5)-1)*100
+    f['rs_above10']=(rs>=rs.rolling(10).mean()).reindex(x.index).where(rs.rolling(10).mean().reindex(x.index).notna())
+    f['sector_known']=False;f['sector_up']=False;f['sector_rs20']=np.nan;f['sector_ret20']=np.nan;f['sector_cmf']=np.nan
+    if sector is not None and len(sector):
+        z=prepare_indicators(sector);c=z.Close;ma=z.SMA50;ret=(c/c.shift(20)-1)*100
+        rat=(c/b.Close.reindex(c.index)).dropna();sr=(rat/rat.shift(20)-1)*100
+        known=ma.notna()&ma.shift(5).notna()&ret.notna()&z.CMF.notna()
+        f['sector_known']=known.reindex(x.index,fill_value=False)
+        f['sector_up']=((c>ma)&(ma>ma.shift(5))&(ret>0)&(z.CMF>=-.05)).reindex(x.index,fill_value=False)
+        f['sector_rs20']=sr.reindex(x.index);f['sector_ret20']=ret.reindex(x.index);f['sector_cmf']=z.CMF.reindex(x.index)
+    return f
+
+def process7_gates(x,f,b,i,s=Settings(),base=None):
+    g=process6_gates(x,f,b,i,s,base);r=f.iloc[i]
+    for n in (20,60,252):
+        v=r[f'rs{n}_same'];g[f'RS{n}統一']=bool(v>0) if np.isfinite(v) else None
+    g['RS短期回復']=bool(r.rs_recover5>0 and r.rs_above10) if np.isfinite(r.rs_recover5) and pd.notna(r.rs_above10) else None
+    g['業種上昇']=bool(r.sector_up) if r.sector_known else None
+    g['業種RS20']=bool(r.sector_rs20>0) if np.isfinite(r.sector_rs20) else None
+    g['努力結果警戒なし']=bool(not r.effort_no_result) if r.supply_known else None
+    return g
+
+def process7_range(p,cap,stop,floor=None,risk=5.):
+    # Strict lower bound, inclusive upper; risk excludes costs/gaps.
+    if not np.isfinite([p,cap,stop]).all() or not (0<stop and 0<p<=cap) or not 0<risk<100:return (np.nan,np.nan,False)
+    lower=max(p,stop,float(floor)) if floor is not None and np.isfinite(floor) else max(p,stop)
+    upper=min(cap,stop/(1-risk/100))
+    return lower,upper,bool(upper>lower)
+
+def process7_track(x,f,b,start,s=Settings(),proposal_fn=None,gate_fn=None):
+    """Chronological close decisions. Original geometry never mutated. Retest low known at right+2 close.
+    Track to fixed deadline or strict hypothetical opening fill. Research variants independently take first eligible opening per setup.
+    """
+    proposal_fn=proposal_fn or process6_proposals;gate_fn=gate_fn or process7_gates
+    first=int(x.index.searchsorted(pd.Timestamp(start)));begin=max(60,first-120)
+    active={};seen={m:set() for m in PROCESS_METHODS};serial=0;daily=[];log=[];candidates=[];opens=[]
+    for i in range(begin,len(x)):
+        dt=x.index[i];bar=x.iloc[i];prev=x.iloc[i-1];r=f.iloc[i];c=float(bar.Close);proposals=proposal_fn(x,f,i)
+        def snapshot(m,a):
+            vals=[r.ma50,r.week30,r.week_cloud,r.day_cloud];floor=max(vals) if np.isfinite(vals).all() else np.nan
+            lo,up,ok=process7_range(a['pivot'],a['cap'],a['live_stop'],floor)
+            if not np.isfinite(floor):lo=up=np.nan;ok=False
+            return dict(date=dt,i=i,method=m,setup_id=a['id'],formed=x.index[a['born']],state=a['state'],reason=a['reason'],pivot=a['pivot'],support=a['support'],original_stop=a['stop'],new_support=a.get('new_support',np.nan),support_date=a.get('support_date',pd.NaT),confirmed_date=a.get('confirmed_date',pd.NaT),stop=a['live_stop'],cap=a['cap'],lower=lo,risk_cap=up,range_ok=ok)
+        def note(m,a,state,reason):
+            a['state']=state;a['reason']=reason;log.append(snapshot(m,a))
+        for m in PROCESS_METHODS:
+            a=active.get(m);terminal=False;trigger=False
+            if a is None:
+                z=proposals.get(m)
+                if not z or z['key'] in seen[m]:
+                    if i>=first:daily.append(dict(date=dt,i=i,method=m,setup_id='',state='形成待ち',reason='新しい確定形状を待つ'))
+                    continue
+                serial+=1;a=dict(z,id=f'7-{m[:2]}-{serial}',born=i,life=max(z['life'],10 if z['kind']=='pull' else 15 if z['kind']=='spring' else z['life']),live_stop=z['stop'],phase='initial',pending=None,filled=set(),last_trigger=-1);seen[m].add(z['key']);active[m]=a
+                _,_,ok=process7_range(a['pivot'],a['cap'],a['stop'])
+                note(m,a,'形成確定' if ok else '形成確定・損失幅矛盾',z['detail']+'／元の価格を固定・次足以降に確認')
+            else:
+                p=a['pivot'];sup=a['support'];kind=a['kind']
+                # Pending order from PREVIOUS close: observed open only, not current high/low/close.
+                pending=a['pending'];a['pending']=None
+                if pending is not None:
+                    for v,(lower,upper,stop) in pending.items():
+                        op=float(bar.Open);ok=bool(lower<op<=upper and 0<stop<op)
+                        why='仮想約定' if ok else '上限超過' if op>upper else '下限未成立／Stop矛盾'
+                        opens.append(dict(date=dt,signal_date=x.index[i-1],method=m,setup_id=a['id'],variant=v,open=op,lower=lower,upper=upper,stop=stop,result=why))
+                        if ok:a['filled'].add(v)
+                    # Only the primary strict branch ends monitoring; other variants are independent comparisons.
+                    if V7_VARIANTS[3] in a['filled']:
+                        note(m,a,'厳選・翌始値成立','前日条件と始値価格を満たした仮想約定');terminal=True
+                    elif pending and V7_VARIANTS[3] in pending:note(m,a,'始値見送り・再待機','翌始値が許容範囲外。期限内の再確認を待つ')
+                if not terminal:
+                    if bar.Low<=a['live_stop'] or c<max(sup,a.get('new_support',sup)) or (kind=='spring' and bar.Low<a['spring_low']):
+                        note(m,a,'監視終了・支持割れ','有効Stop到達または元の支持線終値割れ');terminal=True
+                    elif i-a['born']>a['life']:
+                        note(m,a,'監視終了・期限','元の形成日からの期限。延長しない');terminal=True
+                    elif kind=='break' and a['phase']!='initial' and c<p*.99:
+                        note(m,a,'監視終了・突破失敗','終値が固定ピボットの1%下を割る');terminal=True
+                    else:
+                        # A retest is recognized only two sessions AFTER the low, never on that low date.
+                        j=i-2
+                        if a['phase']=='retest' and j>max(a['born'],a['last_trigger'],a.get('break_i',-1)) and j>=2:
+                            lows=x.Low.iloc[j-2:j+3].to_numpy(float);z=x.iloc[j];vr=f.vr20.iloc[j]
+                            band=.02 if kind!='break' else .01
+                            dry=bool(np.isfinite(vr) and vr<=.8)
+                            if kind=='spring':dry=bool(0<z.Volume<=a['spring_vol']*.8)
+                            if len(lows)==5 and lows[2]<min(lows[0],lows[1],lows[3],lows[4]) and p*(1-band)<=z.Low<=p*(1+band) and z.Close>=p and dry and z.Low>=sup and z.Low*.995<c:
+                                a.update(new_support=float(z.Low),support_date=x.index[j],confirmed_date=dt,live_stop=max(a['live_stop'],float(z.Low*.995)),phase='confirmed',confirm_i=i)
+                                note(m,a,'新支持線確定','低出来高の再確認安値を左右2本で確定。元支持線と元Stopは保存・Stopを下げず次足から適用')
+                        if a['phase']=='confirmed' and i>a['confirm_i']:
+                            trigger=bool(c>p and c>prev.High and c>bar.Open and r.vr20>=1.2)
+                        elif a['phase']=='initial':
+                            if kind=='break':
+                                if prev.Close<=p<c:
+                                    a['break_i']=i
+                                    trigger=bool(r.volume_ratio>=1.4 and c>bar.Open)
+                                    if not trigger:
+                                        a['phase']='retest';note(m,a,'突破後再確認待ち','終値突破・出来高または陽線不足。新しい支持線を待つ')
+                                elif bar.High>p and c<p:
+                                    note(m,a,'監視終了・突破失敗','日中突破したが終値は固定ピボット未満');terminal=True
+                            elif kind=='spring':
+                                if a['spring_low']<=bar.Low<=p*1.02 and 0<bar.Volume<=a['spring_vol']*.8 and c>=p:
+                                    a['phase']='spring_test';a['confirm_i']=i;note(m,a,'Springテスト成立','低出来高・安値維持、次足反発待ち')
+                            else:trigger=bool(c>prev.High and c>bar.Open and r.rebound_vol)
+                        elif a['phase']=='spring_test' and i>a['confirm_i']:
+                            trigger=bool(c>prev.High and c>bar.Open and r.vr20>=1.2)
+                        if trigger and not terminal:
+                            g=gate_fn(x,f,b,i,s);core=all(g.get(k) is True for k in V7_CORE);strict=all(g.get(k) is True for k in V7_STRICT)
+                            vals=[r.ma50,r.week30,r.week_cloud,r.day_cloud];floor=max(vals) if np.isfinite(vals).all() else np.nan
+                            pending={};variants=[]
+                            for v in V7_VARIANTS:
+                                fixed=v in (V7_VARIANTS[0],V7_VARIANTS[6]);stop=a['stop'] if fixed else a['live_stop'];raw=v in V7_VARIANTS[:2];risk=v in V7_VARIANTS[3:]
+                                lo=max(p,stop,floor) if not raw and np.isfinite(floor) else max(p,stop) if raw else np.nan
+                                upper=min(a['cap'],stop/.95) if risk else a['cap']
+                                gate=raw or (core if v==V7_VARIANTS[2] else strict)
+                                if v==V7_VARIANTS[4]:gate=gate and g.get('市場売り圧力・失効考慮') is True
+                                if v==V7_VARIANTS[5]:gate=gate and g.get('RS60統一') is True
+                                if not raw and kind=='break' and m==PROCESS_METHODS[3]:gate=gate and g.get('TT7') is True
+                                price=bool(np.isfinite(lo) and lo<c<=upper and 0<stop<c)
+                                accepted=bool(gate and price and v not in a['filled'])
+                                candidates.append(dict(method=m,setup_id=a['id'],date=dt,i=i,variant=v,pivot=p,lower=lo,cap=upper,stop=stop,original_stop=a['stop'],new_support=a.get('new_support',np.nan),range_ok=bool(np.isfinite(lo) and upper>lo),price_ok=price,gate_ok=bool(gate),accepted=accepted,**{f'gate_{k}':val for k,val in g.items()}))
+                                if accepted:pending[v]=(lo,upper,stop);variants.append(v)
+                            a['pending']=pending or None;a['last_trigger']=i;a['phase']='retest'
+                            fail=[k+('不足' if g.get(k) is None else '未成立') for k in V7_STRICT if g.get(k) is not True]
+                            if m==PROCESS_METHODS[3] and g.get('TT7') is not True:fail.append('TT7未成立・不足')
+                            _,upper,possible=process7_range(p,a['cap'],a['live_stop'],floor)
+                            if not possible or not np.isfinite(floor):fail.append('価格範囲矛盾・不足')
+                            elif c>upper:fail.append('買値上限超過')
+                            elif c<=max(p,floor,a['live_stop']):fail.append('価格下限未成立')
+                            note(m,a,'厳選GO・翌始値待ち' if V7_VARIANTS[3] in pending else '確認成立・再待機','／'.join(fail) or '確認成立。翌始値を確認' )
+                        elif not terminal and a['state'].startswith('形成確定'):
+                            note(m,a,'反発・突破待ち','形成時の価格を維持し、次の確認を待つ')
+            if i>=first:daily.append(snapshot(m,a))
+            if terminal:active.pop(m,None)
+    cols=['date','i','method','setup_id','formed','state','reason','pivot','support','original_stop','new_support','support_date','confirmed_date','stop','cap','lower','risk_cap','range_ok']
+    return pd.DataFrame(daily).reindex(columns=cols),pd.DataFrame(log).reindex(columns=cols),pd.DataFrame(candidates),pd.DataFrame(opens)
+
+def process7_results(x,cand,legacy,start,split,cost=10.,adverse=3.):
+    """Separate chronological periods, each fixed 20-session horizon fully inside period. No parameter fitting."""
+    rows=[]
+    if len(cand):
+        for r in cand[cand.accepted].itertuples(index=False):
+            rows.append(dict(mode=r.method+'／'+r.variant,date=r.date,i=r.i,signal='GO',pivot=r.pivot,lower=r.lower,cap=r.cap,stop=r.stop,reason='v7',setup_id=r.setup_id))
+    old=legacy.copy();old['setup_id']='';hist=pd.concat([old,pd.DataFrame(rows)],ignore_index=True) if rows else old
+    e=master_backtest(x,hist,cost,adverse);out=[];chosen=[]
+    modes=list(FIVE_METHODS[:2])+[m+'／損失5%以内' for m in FIVE_METHODS[:2]]+[m+'／'+v for m in PROCESS_METHODS for v in V7_VARIANTS]
+    for label,lo,hi in [('全期間',pd.Timestamp(start),x.index[-1]),('前半・研究',pd.Timestamp(start),pd.Timestamp(split)-pd.Timedelta(days=1)),('後半・時系列比較',pd.Timestamp(split),x.index[-1])]:
+        for mode in modes:
+            baseline_risk=mode.endswith('／損失5%以内');base_mode=mode.removesuffix('／損失5%以内') if baseline_risk else mode
+            q=e[(e['mode']==base_mode)&(e.horizon==20)&e.open_ok&(e.date>=lo)&(e.exit_date<=hi)].sort_values('i') if len(e) else e
+            if baseline_risk and len(q):q=q[q.risk5_ok].copy();q['mode']=mode
+            # First actual eligible fill per setup is enforced by tracker; no overlapping fixed 20-day intervals.
+            ids=[];last=-1
+            for idx,r in q.iterrows():
+                if r.i>=last:ids.append(idx);last=r.i+20
+            q=q.loc[ids];n=len(q)
+            if label=='全期間' and n:chosen.append(q)
+            out.append(dict(期間=label,方式=mode,件数=n,**{'20日平均%':q.return_pct.mean() if n else np.nan,'利益割合%':100*q.return_pct.gt(0).mean() if n else np.nan,'5日逆行率%':100*q.early_bad.mean() if n else np.nan,'最悪逆行%':q.mae_pct.min() if n else np.nan,'Stopあり平均%':q.stop_return_pct.mean() if n else np.nan}))
+    return e,pd.DataFrame(out),pd.concat(chosen,ignore_index=True) if chosen else pd.DataFrame()
+
+def process7_run(x,b,vol,sector,start,split,cost=10.,adverse=3.):
+    f=process7_features(x,b,vol,sector);d,l,c,o=process7_track(x,f,b,start);legacy,g=process6_legacy(x,b,f,start)
+    # Same I candidates, unified RS/sector and other independent gates.
+    gates=pd.DataFrame([dict(date=r.date,i=r.i,**process7_gates(x,f,b,r.i)) for r in g.itertuples(index=False)])
+    e,summary,chosen=process7_results(x,c,legacy,start,split,cost,adverse);audit=process6_iaudit(gates,e)
+    warn=process6_warning_audit(x,f,start,cost,adverse)
+    # Matched first entries, risk 5% only. Same prior-day strict gates for additional tranches.
+    pos=[];plog=[]
+    def addgate(x,f,b,i,*args):
+        gg=process7_gates(x,f,b,i);ok=all(gg.get(k) is True for k in V7_STRICT)
+        return {k:ok for k in PROCESS_CORE+PROCESS_EXTRA}
+    if len(chosen):
+        for r in chosen[chosen.risk5_ok & (chosen['mode'].eq(FIVE_METHODS[1]+'／損失5%以内')|chosen['mode'].str.endswith('／'+V7_VARIANTS[3]))].itertuples(index=False):
+            for style in ('一括固定','試し玉固定','試し玉＋Stop引上げ'):
+                z,events=process6_position(x,f,b,r.i,r.stop,cost,style,gate_fn=addgate)
+                if z is not None:pos.append(dict(mode=r.mode,date=r.date,style=style,**z));plog.extend(dict(mode=r.mode,signal_date=r.date,style=style,**v) for v in events)
+    detail=pd.DataFrame(pos);ps=[]
+    if len(detail):
+        for (m,k),q in detail.groupby(['mode','style']):ps.append(dict(方式=m,管理=k,件数=len(q),**{'平均資金損益%':q.return_pct.mean(),'最悪資金損益%':q.return_pct.min(),'追加あり件数':int(q.adds.gt(0).sum()),'平均投入率%':q.invested_pct.mean()}))
+    return dict(f=f,daily=d,log=l,candidates=c,opening=o,legacy=legacy,summary=summary,events=e,audit=audit,warning=warn,positions=pd.DataFrame(ps),position_log=pd.DataFrame(plog))
+
+def process7_report(ticker,sector_name,r,start,split,cost,adverse):
+    f=r['f'];now=f.iloc[-1];latest=r['daily'][r['daily'].date==f.index[-1]];log=r['log'];cand=r['candidates'];opening=r['opening']
+    recent=log[pd.to_datetime(log.date)>=pd.Timestamp(start)];states=recent.groupby(['method','state']).size().rename('回数').reset_index()
+    if len(cand):
+        z=cand[cand.date>=pd.Timestamp(start)];counts=z.groupby(['method','variant']).agg(確認回数=('accepted','size'),価格範囲成立=('range_ok','sum'),終値価格成立=('price_ok','sum'),環境成立=('gate_ok','sum'),翌始値待ち=('accepted','sum')).reset_index()
+    else:counts=pd.DataFrame()
+    oc=opening[opening.signal_date>=pd.Timestamp(start)].groupby(['method','variant','result']).size().rename('件数').reset_index() if len(opening) else pd.DataFrame()
+    evidence={k:fmt(now[k]) for k in ['stage6','slope4_pct','week30','week_cloud','day_cloud','market_up','dist25','dist_active','rs20_same','rs60_same','rs252_same','rs_recover5','sector_known','sector_up','sector_ret20','sector_rs20','sector_cmf','effort_no_result']}
+    old=r['legacy'][r['legacy'].date==f.index[-1]]
+    tables={'現在の監視':latest.drop(columns=['i'],errors='ignore'),'旧A/I':old,'判断変更回数':states,'候補別条件':counts,'翌始値結果':oc,'20日重複なし・期間別':r['summary'],'Iの個別条件':r['audit'],'警戒個別':r['warning'],'購入後管理':r['positions'],'直近の判断変更':recent.tail(20).drop(columns=['i'],errors='ignore')}
+    report=f'【先人5人・売買過程追跡 v7.0】{ticker}／業種{sector_name or "不足"}／{f.index[-1].date()}／開始{start}／後半開始{split}／片道{cost}bp／逆行{adverse}%\n'+str(evidence)
+    for title,t in tables.items():report+='\n【'+title+'】\n'+(t.round(3).to_string(index=False,na_rep='不足') if len(t) else '候補・データなし')
+    report+='\n研究用。後半は時系列比較（過去に閲覧済みの期間を真の未使用と呼ばない）。市場・業種上昇必須、ディストリビューション・RSは主方式では参考。厳選の損失幅5%は費用・窓開け除外。主方式の始値成立で共通監視終了（他方式も同じ監視窓の条件比較）。決算・実約定・税為替・口座全体運用未反映。'
+    return evidence,tables,report
+
+def process7_app(st):
+    st.title('先人5人・売買過程追跡 v7.0')
+    st.caption('価格の矛盾検出・再確認支持線・個別条件比較。研究用の近似であり、先人本人の公式や売買保証ではありません。')
+    with st.sidebar:
+        tickers=st.text_input('米国株（カンマで複数指定）','WMT');asof=st.date_input('分析日（確定日足）',date.today()-timedelta(days=1),max_value=date.today())
+        years=st.selectbox('過去検証年数',[3,5,8],index=1);hold=st.selectbox('後半の時系列比較年数',[1,2],index=1)
+        bench=st.text_input('市場指数','^GSPC').strip().upper();vb=st.text_input('市場出来高代理','SPY').strip().upper()
+        mapping=st.text_input('業種ETFの指定・修正（例 WMT:XLP,NVDA:XLK）','')
+        cost=st.number_input('片道コスト bp',0.,100.,10.);adverse=st.number_input('5日内逆行基準%',.1,20.,3.)
+    st.write('元の価格を固定して待つ → 反発・突破 → 価格矛盾を確認 → 低出来高の再確認 → 新しい安値の確定 → 翌日始値。')
+    st.info('主方式は市場・業種・日足週足の上昇を必須とし、市場売り圧力とRSは参考表示。比較方式で必須にした効果を調べます。形状価格のみは研究用です。')
+    if st.button('v7.0 追跡・比較検証',type='primary'):
+        try:
+            names=list(dict.fromkeys(t.strip().upper() for t in tickers.split(',') if t.strip()))
+            if not 1<=len(names)<=8 or any('.' in t or '^' in t or t.endswith('-USD') for t in names):raise ValueError('米国株を1〜8銘柄指定してください。')
+            smap=V7_SECTORS.copy()
+            for pair in mapping.split(','):
+                if not pair.strip():continue
+                t,etf=map(lambda a:a.strip().upper(),pair.split(':',1))
+                if etf not in V7_ETFS:raise ValueError('業種はXLシリーズ11 ETFのいずれかを指定してください。')
+                smap[t]=etf
+            if not bench or not vb:raise ValueError('市場指数と出来高代理を指定してください。')
+            start=(pd.Timestamp(asof)-pd.DateOffset(years=years)).date();split=(pd.Timestamp(asof)-pd.DateOffset(years=hold)).date();fetch=start-timedelta(days=850);end=asof+timedelta(days=1)
+            store={};errors=[];cache={}
+            def get(t):
+                if t not in cache:cache[t]=download_data(t,start=fetch,end=end).loc[:pd.Timestamp(asof)]
+                return cache[t]
+            b=get(bench);vol=get(vb)
+            for t in names:
+                try:
+                    with st.spinner(t+'：監視履歴・個別条件・期間別検証を計算中'):
+                        x=prepare_indicators(get(t));etf=smap.get(t);sector=None
+                        if etf:
+                            try:sector=get(etf)
+                            except Exception as exc:errors.append(t+' 業種データ不足：'+str(exc))
+                        if len(x)<61 or x.index[-1]<pd.Timestamp(start):raise ValueError('分析期間の有効日足が不足')
+                        r=process7_run(x,b,vol,sector,start,split,cost,adverse);evidence,tables,report=process7_report(t,etf,r,start,split,cost,adverse)
+                        store[t]=dict(x=x,r=r,etf=etf,evidence=evidence,tables=tables,report=report)
+                except Exception as exc:errors.append(t+'：'+str(exc))
+            st.session_state['process7_output']=(store,errors,start,split,asof)
+        except Exception as exc:st.error(str(exc));return
+    if 'process7_output' not in st.session_state:return
+    store,errors,start,split,asof=st.session_state['process7_output']
+    for err in errors:st.warning(err)
+    if not store:return
+    st.caption(f'表示中の実行結果：{start}〜{asof}／後半開始 {split}。設定を変更した場合は再実行してください。')
+    st.caption('業種は事前登録または手動指定。過去の所属変更は未反映。未知の銘柄は業種不足で厳選不可。')
+    multi=pd.concat([v['r']['summary'].assign(銘柄=t) for t,v in store.items()],ignore_index=True)
+    st.subheader('複数銘柄・同じ条件の比較');st.dataframe(multi[(multi.期間=='全期間')&(multi.方式.isin(FIVE_METHODS[:2])|multi.方式.str.endswith('／損失5%以内')|multi.方式.str.endswith('／'+V7_VARIANTS[3]))].round(3),hide_index=True)
+    t=st.selectbox('詳細表示する銘柄',list(store));z=store[t];r=z['r'];x=z['x'];f=r['f'];method=st.selectbox('追跡チャートの方式',PROCESS_METHODS,index=3)
+    st.subheader('① 現在の環境');st.write(z['evidence']);st.caption('RS20・60・252は全て対市場比率の期間騰落率。業種は50日線上、50日線上向き、20日騰落プラス、CMF≧−0.05を確認。RSは別項目。')
+    st.subheader('② 何を待っているか・価格矛盾');st.dataframe(z['tables']['現在の監視'].round(3),hide_index=True);st.dataframe(z['tables']['旧A/I'].round(3),hide_index=True)
+    now=z['tables']['現在の監視'];a=now[now.method==method]
+    if len(a) and a.iloc[0].setup_id:
+        q=a.iloc[0];st.write(f"{method}：{q.state} ／ {q.reason}")
+        if pd.notna(q.range_ok) and not bool(q.range_ok):st.warning('現在のピボット・上昇環境の下限と、Stopから計算した5%損失上限が両立しないか、必要情報が不足しています。無理に購入せず再確認を待ちます。')
+    import plotly.graph_objects as go
+    q=x.tail(180);fig=go.Figure(go.Candlestick(x=q.index,open=q.Open,high=q.High,low=q.Low,close=q.Close,increasing_line_color='#dc2626',decreasing_line_color='#15803d',name=t))
+    for k,lab,col in [('SMA20','20日線','#d97706'),('SMA50','50日線','#2563eb'),('SMA200','200日線','#7c3aed')]:fig.add_scatter(x=q.index,y=q[k],name=lab,line=dict(color=col))
+    d=r['daily'][r['daily'].method==method].set_index('date').reindex(q.index)
+    for k,lab,col in [('pivot','固定ピボット','#dc2626'),('support','元支持線','#15803d'),('new_support','新支持線','#0891b2'),('original_stop','元Stop','#9ca3af'),('stop','有効Stop','#374151'),('risk_cap','5%損失上限','#d97706')]:fig.add_scatter(x=q.index,y=d[k],name=lab,line=dict(color=col,dash='dot'),connectgaps=False)
+    l=r['log'][(r['log'].method==method)&(r['log'].date>=q.index[0])];fig.add_scatter(x=l.date,y=x.Close.reindex(l.date).to_numpy(),mode='markers',text=l.state.astype(str)+'：'+l.reason.astype(str),hovertemplate='%{x|%Y-%m-%d}<br>%{text}<extra></extra>',name='判断変更')
+    fig.update_layout(template='plotly_white',font=dict(color='black'),height=540,xaxis_rangeslider_visible=False,legend=dict(orientation='h'));st.plotly_chart(fig,use_container_width=True)
+    for title,table in z['tables'].items():
+        if title in ('現在の監視','旧A/I'):continue
+        st.subheader(title);st.dataframe(table.round(3),hide_index=True)
+    st.caption('後半は条件を変えず時系列で比較。既に見たデータは真の未使用期間ではありません。20日保有の重複を方式内で除外。厳選の5%は価格差のみ、実際の損失を保証しません。')
+    st.subheader('相談用レポート');st.code(z['report'],language=None);st.download_button('レポート保存',z['report'],t+'_v7_report.txt')
+    st.download_button('全銘柄の比較CSV',multi.to_csv(index=False).encode('utf-8-sig'),'v7_multi.csv')
+    for key in ('daily','log','candidates','opening','events','position_log'):
+        st.download_button(key+' CSV',r[key].to_csv(index=False).encode('utf-8-sig'),t+'_'+key+'.csv')
+    st.caption('決算前手仕舞い、実注文、税・為替、口座資産全体の運用は未実装。過去データから再構築する研究であり、常時監視ではありません。')
+
+def app():
+    import streamlit as st
+    st.set_page_config(page_title='先人5人・売買過程追跡 v7.0',layout='wide')
+    choice=st.sidebar.radio('研究プログラム選択',['売買過程追跡 v7.0','売買過程追跡 v6.0','先人5人統合研究 v5.0','先人の売買法研究 v4.0','従来の谷線押し目 v3.0'])
+    if 'v7.0' in choice:process7_app(st)
+    elif 'v6.0' in choice:process6_app(st)
+    elif 'v5.0' in choice:five_app(st)
+    elif 'v4.0' in choice:masters_app(st)
+    else:legacy_app()
+
 if __name__=='__main__':app()
