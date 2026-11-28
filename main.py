@@ -4,7 +4,7 @@ from datetime import date, timedelta
 import numpy as np
 import pandas as pd
 
-VERSION = '指定条件改善版 v3.0'
+VERSION = '先人の売買法研究版 v4.0（v3.0併設）'
 OHLCV = ['Open','High','Low','Close','Volume']
 
 @dataclass(frozen=True)
@@ -513,9 +513,10 @@ def warning_audit(e):
     return pd.DataFrame(rows)
 
 
-def app():
+def legacy_app():
+    VERSION = "指定条件改善版 v3.0"
     import streamlit as st
-    st.set_page_config(page_title=VERSION,layout='wide'); st.title('第2ステージ・谷線押し目判定')
+    st.title('第2ステージ・谷線押し目判定')
     st.caption(VERSION+'｜独立研究用・既存の第16版とは別')
     with st.sidebar:
         ticker=st.text_input('銘柄', 'WMT').strip().upper(); manual=st.text_input('ベンチマーク（空欄なら自動）',''); bench=resolve_benchmark_auto(ticker,manual)
@@ -621,4 +622,204 @@ def app():
     except Exception as e:
         st.error(f'実行できませんでした：{e}'); st.caption('銘柄コード、データ取得先、分析日を確認してください。')
 
-if __name__=='__main__': app()
+
+
+# v4: published numerical rules and explicitly labelled research proxies.
+MASTER_METHODS = ('原仕様A・谷線', 'v3 I・厳選谷線', 'ミネルヴィニ・VCP近似', 'ミネルヴィニ・VCP＋RS評価入力', 'オニール・フラットベース近似', 'オニール・カップ近似', 'オニール・CAN SLIM入力併用')
+MASTER_INPUTS = ['known_date','rs_rating','eps_q_yoy_pct','eps_annual_cagr3_pct','annual_eps_rising','new_catalyst','institutional_support']
+
+def master_snapshots(index, raw=None):
+    """Complete dated snapshots, not forward-filled field by field. Strictly after known_date."""
+    out=pd.DataFrame(index=index,columns=MASTER_INPUTS[1:],dtype=float)
+    if raw is None or raw.empty:return out
+    if not set(MASTER_INPUTS).issubset(raw.columns):raise ValueError('CSVの列が不足しています。テンプレートを使用してください。')
+    raw=raw[MASTER_INPUTS].copy()
+    raw['known_date']=pd.to_datetime(raw.known_date,format='%Y-%m-%d',errors='raise')
+    if raw.known_date.isna().any() or raw.known_date.duplicated().any():raise ValueError('known_dateは重複・欠損不可')
+    for k in MASTER_INPUTS[1:]:
+        raw[k]=pd.to_numeric(raw[k],errors='raise')
+        if np.isinf(raw[k]).any():raise ValueError('CSVに無限大は使用できません')
+    for k in ['annual_eps_rising','new_catalyst','institutional_support']:
+        if not raw[k].dropna().isin([0,1]).all():raise ValueError(k+' は0/1/空欄')
+    if not raw.rs_rating.dropna().between(1,99).all():raise ValueError('RS評価は1〜99')
+    z=pd.merge_asof(pd.DataFrame({'session':index}),raw.sort_values('known_date'),left_on='session',right_on='known_date',direction='backward',allow_exact_matches=False).set_index('session')
+    age=(z.index.to_series()-z.known_date).dt.days
+    for k in MASTER_INPUTS[1:]:out[k]=z[k].where(age.le(7 if k=='rs_rating' else 120))
+    return out
+
+def master_features(x, benchmark, snapshots=None, low_threshold=30):
+    c,h,l,v=x.Close,x.High,x.Low,x.Volume
+    f=pd.DataFrame(index=x.index)
+    for n in (50,150,200):f[f'ma{n}']=c.rolling(n).mean()
+    f['low52']=l.rolling(252).min();f['high52']=h.rolling(252).max()
+    f['off_low']=(c/f.low52-1)*100;f['off_high']=(1-c/f.high52)*100
+    f['tt_known']=f[['ma50','ma150','ma200','low52','high52']].notna().all(axis=1)&f.ma200.shift(21).notna()
+    f['T1']= (c>f.ma150)&(c>f.ma200);f['T2']=f.ma150>f.ma200;f['T3']=f.ma200>f.ma200.shift(21)
+    f['T4']=(f.ma50>f.ma150)&(f.ma50>f.ma200);f['T5']=c>f.ma50;f['T6']=f.off_low>=low_threshold;f['T7']=f.off_high<=25
+    f['tt7']=f.tt_known&f[[f'T{i}' for i in range(1,8)]].all(axis=1)
+    # same-calendar common observations; absent same-day market data never passes.
+    bc=benchmark.Close.sort_index(); bma50=bc.rolling(50).mean();bma200=bc.rolling(200).mean()
+    f['market_known']= (bc.notna()&bma50.notna()&bma200.notna()&bc.shift(20).notna()).reindex(x.index,fill_value=False)
+    f['market_up']=((bc>bma50)&(bc>bma200)&(bc>bc.shift(20))).reindex(x.index,fill_value=False)
+    rs=(c/bc.reindex(x.index)).dropna();f['rs_change252']=(rs/rs.shift(252)-1)*100
+    f['rs_proxy']=((rs>rs.shift(252))&(rs>=rs.rolling(10).mean())).reindex(x.index,fill_value=False)
+    f['rs_proxy_known']=f.rs_change252.notna()
+    sn=master_snapshots(x.index,snapshots);f=f.join(sn)
+    f['T8_known']=f.rs_rating.notna();f['T8']=f.rs_rating.ge(70);f['tt8']=f.tt7&f.T8
+    f['volume_ratio']=v/v.shift(1).rolling(50).mean().replace(0,np.nan)
+    f['new_high']=c>h.shift(1).rolling(252).max()
+    # Three fixed, non-overlapping windows before the signal: a contraction proxy, NOT a swing VCP recognizer.
+    def width(n,shift):
+        hi=h.shift(shift).rolling(n).max();lo=l.shift(shift).rolling(n).min();return (1-lo/hi)*100
+    f['vcp_w1']=width(20,16);f['vcp_w2']=width(10,6);f['vcp_w3']=width(5,1)
+    f['vcp_dry']=v.shift(1).rolling(5).mean()/v.shift(6).rolling(30).mean().replace(0,np.nan)
+    f['vcp_shape']=(f.vcp_w1>=5)&(f.vcp_w1<=35)&(f.vcp_w2<=.8*f.vcp_w1)&(f.vcp_w3<=.8*f.vcp_w2)&(f.vcp_w3<=8)&(f.vcp_dry<=.8)
+    f['vcp_pivot']=h.shift(1).rolling(5).max();f['vcp_stop']=l.shift(1).rolling(5).min()*.995
+    f['vcp_break']=f.vcp_shape&(c>f.vcp_pivot)&(c<=f.vcp_pivot*1.02)&(f.volume_ratio>=1.4)&(c> x.Open)
+    # Flat base: 25 prior sessions, prior advance measured before base, not after breakout.
+    f['flat_depth']=width(25,1);f['flat_pivot']=h.shift(1).rolling(25).max()
+    f['flat_prior_run']=(c.shift(26)/l.shift(26).rolling(60).min()-1)*100
+    f['flat_shape']=(f.flat_depth<=15)&(f.flat_prior_run>=30)
+    f['flat_break']=f.flat_shape&(c>f.flat_pivot)&(c<=f.flat_pivot*1.05)&(f.volume_ratio>=1.4)&(c>x.Open)
+    # Cup-and-handle proxy: fixed 40-bar cup + 5-bar handle; left/right rims and middle low.
+    left=h.shift(36).rolling(10).max();middle=l.shift(16).rolling(20).min();right=h.shift(6).rolling(10).max()
+    handle_hi=h.shift(1).rolling(5).max();handle_lo=l.shift(1).rolling(5).min()
+    f['cup_depth']=(1-middle/left)*100;f['handle_depth']=(1-handle_lo/handle_hi)*100
+    f['cup_pivot']=handle_hi;f['cup_prior_run']=(c.shift(46)/l.shift(46).rolling(60).min()-1)*100
+    f['cup_shape']=f.cup_depth.between(12,33)&(right>=left*.95)&(right<=left*1.03)&(handle_hi>=left*.90)&(handle_hi<=right*1.02)&(handle_lo>=(left+middle)/2)&(f.handle_depth<=12)&(f.cup_prior_run>=30)
+    f['cup_break']=f.cup_shape&(c>f.cup_pivot)&(c<=f.cup_pivot*1.05)&(f.volume_ratio>=1.4)&(c>x.Open)
+    f['C']=f.eps_q_yoy_pct.ge(25);f['A']=f.eps_annual_cagr3_pct.ge(25)&f.annual_eps_rising.eq(1)
+    f['N']=f.new_high|f.new_catalyst.eq(1);f['S']=f.volume_ratio.ge(1.4);f['L']=f.T8;f['I']=f.institutional_support.eq(1);f['M']=f.market_up
+    f['can_known']=f[['eps_q_yoy_pct','eps_annual_cagr3_pct','annual_eps_rising','rs_rating','institutional_support']].notna().all(axis=1)&(f.new_high|f.new_catalyst.notna())&f.market_known&f.volume_ratio.notna()
+    f['can_pass']=f.can_known&f[list('CANSLIM')].all(axis=1)
+    return f
+
+def master_candidates(x,b,s=Settings(),start=None,snapshots=None,low_threshold=30,legacy=True):
+    f=master_features(x,b,snapshots,low_threshold);rows=[]
+    first=pd.Timestamp(start) if start is not None else x.index[-1]
+    w=weekly_evidence(x);d=cloud_bounds(x)
+    for i,dt in enumerate(x.index):
+        if dt<first or i<max(60,s.box_lookback+1)-1:continue
+        r=f.iloc[i];c=float(x.Close.iloc[i]);v=evaluate_v3(x.iloc[:i+1],b,s,w,d) if legacy else None
+        if v:
+            for name,key in zip(MASTER_METHODS[:2],[MODES_V3[0],MODES_V3[8]]):
+                a=v[key];rows.append(dict(mode=name,i=i,date=dt,signal=a['signal'],pivot=a['valley'],cap=a['buy_cap'],lower=a['strict_lower'],stop=a['stop'],reason=' / '.join(a['reasons'])))
+        specs=[(MASTER_METHODS[2],bool(r.tt7 and r.rs_proxy and r.market_up),bool(r.vcp_break),r.vcp_pivot,2.,r.vcp_stop,'TT7・RS代理・市場・VCP近似'),(MASTER_METHODS[3],bool(r.tt8 and r.market_up),bool(r.vcp_break),r.vcp_pivot,2.,r.vcp_stop,'TT8入力・市場・VCP近似'),(MASTER_METHODS[4],bool(r.market_up and r.rs_proxy and c>r.ma50),bool(r.flat_break),r.flat_pivot,5.,np.nan,'市場・RS代理・フラットベース近似'),(MASTER_METHODS[5],bool(r.market_up and r.rs_proxy and c>r.ma50),bool(r.cup_break),r.cup_pivot,5.,np.nan,'市場・RS代理・カップ近似')]
+        # Predetermined priority: flat before cup; selection at close, not next open.
+        pivot=r.flat_pivot if r.flat_break else r.cup_pivot
+        specs.append((MASTER_METHODS[6],bool(r.can_pass),bool(r.flat_break or r.cup_break),pivot,5.,np.nan,'CAN SLIM入力併用・ベース近似'))
+        for name,gate,shape,pivot,cap_pct,stop,desc in specs:
+            cap=pivot*(1+cap_pct/100); valid=bool(np.isfinite(pivot) and (not np.isfinite(stop) or 0<stop<c))
+            rows.append(dict(mode=name,i=i,date=dt,signal='GO' if gate and shape and valid else 'WAIT',pivot=pivot,cap=cap,lower=pivot,stop=stop,reason=desc+'／'+('選別成立' if gate else '選別未成立・不足')+'／'+('突破成立' if shape else '形状・突破未成立')))
+    return f,pd.DataFrame(rows)
+
+def master_backtest(x,hist,cost=10.,adverse=3.):
+    """Only GO entries; fixed 5/10/20 bars. Non-overlap selection independent of outcome."""
+    rows=[];fee=cost/10000;ratio=(1-fee)/(1+fee)
+    if hist.empty:return pd.DataFrame()
+    for r in hist[hist.signal=='GO'].itertuples(index=False):
+        for h in (5,10,20):
+            if r.i+h>=len(x):continue
+            path=x.iloc[r.i+1:r.i+h+1];entry=float(path.Open.iloc[0]);exit_=float(path.Close.iloc[-1]);stop=float(r.stop) if np.isfinite(r.stop) else entry*.93
+            ok=bool(entry>=r.pivot and entry>r.lower and entry<=r.cap and entry>stop)
+            loss=(1-stop/entry)*100
+            valid=0<stop<entry; hit=False;stop_exit=exit_
+            if valid:
+                for bar in path.itertuples():
+                    if bar.Open<=stop or bar.Low<=stop:
+                        hit=True;stop_exit=min(float(bar.Open),stop);break
+            # Optional O'Neil-inspired simple exit: fixed 7% stop and +20% from pivot.
+            # Ambiguous intraday ordering uses stop first; gap opening price is known first.
+            target_return=np.nan
+            if r.mode.startswith('オニール') and valid and ok:
+                target=r.pivot*1.20; target_exit=exit_
+                for bar in path.itertuples():
+                    if bar.Open<=stop:target_exit=float(bar.Open);break
+                    if bar.Open>=target:target_exit=float(bar.Open);break
+                    if bar.Low<=stop:target_exit=stop;break
+                    if bar.High>=target:target_exit=target;break
+                target_return=(target_exit/entry*ratio-1)*100
+            rows.append(dict(mode=r.mode,date=r.date,i=r.i,horizon=h,entry_date=path.index[0],exit_date=path.index[-1],entry=entry,stop=stop,open_ok=ok,risk_pct=loss,risk5_ok=ok and loss<=5,return_pct=(exit_/entry*ratio-1)*100,early_bad=path.Low.head(5).min()/entry-1<=-adverse/100,mae_pct=(path.Low.min()/entry-1)*100,stop_valid=valid,stop_hit=hit if valid else np.nan,stop_return_pct=(stop_exit/entry*ratio-1)*100 if valid else np.nan,target_return_pct=target_return))
+    return pd.DataFrame(rows)
+
+def master_summary(e):
+    rows=[]
+    for m in MASTER_METHODS:
+        for h in (5,10,20):
+            g=e[(e['mode']==m)&(e.horizon==h)] if not e.empty else e
+            for label in ('全GO','始値確認','始値確認・重複なし','始値＋損失5%・重複なし'):
+                q=g.copy()
+                if not q.empty and label!='全GO':q=q[q.risk5_ok if label.startswith('始値＋') else q.open_ok]
+                if not q.empty and '重複なし' in label:
+                    ids=[];last=-1
+                    for idx,r in q.sort_values('i').iterrows():
+                        if r.i<last:continue
+                        ids.append(idx);last=r.i+h
+                    q=q.loc[ids]
+                if q.empty:stats={'件数':0,'平均損益%':np.nan,'利益割合%':np.nan,'5日逆行率%':np.nan,'最悪逆行%':np.nan,'Stopあり平均%':np.nan,'7%Stop＋20%利確平均%':np.nan}
+                else:stats={'件数':len(q),'平均損益%':q.return_pct.mean(),'利益割合%':100*(q.return_pct>0).mean(),'5日逆行率%':100*q.early_bad.mean(),'最悪逆行%':q.mae_pct.min(),'Stopあり平均%':q.stop_return_pct.mean(),'7%Stop＋20%利確平均%':q.target_return_pct.mean()}
+                rows.append({'方式':m,'保有本数':h,'区分':label,**stats})
+    return pd.DataFrame(rows)
+
+def masters_app(st):
+    st.title('先人の売買法研究：ミネルヴィニ・オニール')
+    st.warning('非公式の研究実装。RS代理はIBD RS Ratingではなく、VCP・カップ・市場判断は独自の数値近似。自動売買ではありません。')
+    with st.sidebar:
+        ticker=st.text_input('銘柄','WMT').strip().upper();bench=resolve_benchmark_auto(ticker,st.text_input('市場指数（空欄で自動）',''))
+        asof=st.date_input('分析日（確定足）',date.today()-timedelta(days=1),max_value=date.today());years=st.selectbox('過去検証年数',[1,3,5],index=2)
+        low_threshold=st.radio('52週安値からの上昇基準（書籍の版による）',[30,25]);cost=st.number_input('片道コスト bp',0.,100.,10.);adverse=st.number_input('5日内逆行基準%',.1,20.,3.)
+        run_history=st.checkbox('過去検証も実行',True)
+    st.caption('ミネルヴィニ：50/150/200日線と52週高安、200日線21本前比、RS評価70以上。オニール：CAN SLIM、25本フラットベース、カップ近似。')
+    st.write('決算・RS Rating・機関保有などは価格から推定して合格にしません。当時公表済みの数値をCSVで入力できる場合だけ追加判定します。')
+    st.download_button('過去情報入力CSVテンプレート',','.join(MASTER_INPUTS)+'\n','known_factors.csv','text/csv')
+    upload=st.file_uploader('この銘柄の時点別情報CSV（任意）',type=['csv']);verified=st.checkbox('公表済み情報のみ、当時の値で記録したことを確認')
+    st.caption('known_date=情報を知った日（YYYY-MM-DD）、eps_q_yoy_pct=前年同四半期EPS成長率、eps_annual_cagr3_pct=3年EPS年率、annual_eps_rising/new_catalyst/institutional_support=1成立/0未成立/空欄不明。各行は全項目のスナップショット。翌日以降のみ使用、RSは7暦日・他は120暦日で失効。')
+    if not st.button('先人の売買法を検証',type='primary'):return
+    try:
+        if upload is not None and not verified:raise ValueError('CSVの時点情報確認が必要です。')
+        raw=pd.read_csv(upload) if upload is not None else None
+        begin=(pd.Timestamp(asof)-pd.DateOffset(years=years)).date();start=begin-timedelta(days=850);end=asof+timedelta(days=1)
+        x=prepare_indicators(download_data(ticker,start=start,end=end).loc[:pd.Timestamp(asof)])
+        b=download_data(bench,start=start,end=end).loc[:pd.Timestamp(asof)]
+        if len(x)<60:raise ValueError('60本以上必要')
+        with st.spinner('時点別判定・事後検証中'):
+            f,hist=master_candidates(x,b,start=begin if run_history else x.index[-1],snapshots=raw,low_threshold=low_threshold)
+            e=master_backtest(x,hist,cost,adverse);summary=master_summary(e)
+        r=f.iloc[-1];latest=hist[hist.date==x.index[-1]]
+        st.subheader(f'{ticker} / {x.index[-1].date()}：トレンドテンプレート')
+        labels=['株価 > 150・200日線','150日線 > 200日線','200日線が21本前より上','50日線 > 150・200日線','株価 > 50日線',f'52週安値から{low_threshold}%以上','52週高値から25%以内','RS Rating 70以上（入力）']
+        checks=pd.DataFrame({'条件':labels,'判定':['不足' if not (r.tt_known if j<8 else r.T8_known) else '成立' if r[f'T{j}'] else '未成立' for j in range(1,9)]})
+        st.dataframe(checks,hide_index=True);st.write('52週安値からの上昇%',fmt(r.off_low),'52週高値からの下落%',fmt(r.off_high),'RS代理（252本変化%）',fmt(r.rs_change252))
+        st.write('VCP近似の値幅%（古→新）',[fmt(r[k]) for k in ('vcp_w1','vcp_w2','vcp_w3')],'出来高収縮比',fmt(r.vcp_dry),'突破出来高比',fmt(r.volume_ratio))
+        st.subheader('CAN SLIM（入力と近似のチェック）')
+        cl={'C':'四半期EPS前年比25%以上','A':'3年EPS年率25%以上＋毎年増加','N':'新高値または新材料（入力）','S':'突破出来高1.4倍以上（需給代理）','L':'RS Rating 70以上（入力）','I':'機関投資家の支持（入力）','M':'市場の50/200日線・20日上昇（代理）'}
+        known={'C':pd.notna(r.eps_q_yoy_pct),'A':pd.notna(r.eps_annual_cagr3_pct) and pd.notna(r.annual_eps_rising),'N':bool(r.new_high or pd.notna(r.new_catalyst)),'S':pd.notna(r.volume_ratio),'L':r.T8_known,'I':pd.notna(r.institutional_support),'M':r.market_known}
+        ct=pd.DataFrame([{'項目':k+' '+v,'判定':'不足' if not known[k] else '成立' if r[k] else '未成立'} for k,v in cl.items()]);st.dataframe(ct,hide_index=True)
+        st.subheader('現在の方式別判断（GOは翌日始値確認待ち）');st.dataframe(latest[['mode','signal','pivot','cap','stop','reason']],hide_index=True)
+        st.caption('オニールの固定Stopは購入価格の7%下を仮定するため、購入前は不足表示。価格は調整後。ピボットは高値そのもの、10セント加算は非適用。')
+        import plotly.graph_objects as go
+        q=x.tail(180);fig=go.Figure(go.Candlestick(x=q.index,open=q.Open,high=q.High,low=q.Low,close=q.Close,increasing_line_color='#dc2626',decreasing_line_color='#15803d',name=ticker))
+        for n,col in [(50,'#2563eb'),(150,'#d97706'),(200,'#7c3aed')]:fig.add_scatter(x=q.index,y=f[f'ma{n}'].reindex(q.index),name=f'{n}日線',line=dict(color=col))
+        for key,label in [('vcp_pivot','VCP近似ピボット'),('flat_pivot','フラット近似ピボット'),('cup_pivot','カップ近似ピボット')]:
+            if np.isfinite(r[key]):fig.add_hline(y=r[key],annotation_text=label,line_dash='dot')
+        fig.update_layout(template='plotly_white',font=dict(color='black'),height=550,xaxis_rangeslider_visible=False);st.plotly_chart(fig,use_container_width=True)
+        counts=pd.crosstab(hist['mode'],hist.signal).reindex(index=MASTER_METHODS,columns=['GO','WAIT','DANGER'],fill_value=0)
+        report=f'【先人の売買法研究 v4.0】{ticker}／{bench}／{x.index[-1].date()}／{begin if run_history else "現在のみ"}／安値基準{low_threshold}%／片道{cost}bp／逆行{adverse}%\n'+checks.to_string(index=False)+'\n'+ct.to_string(index=False)+'\n'+latest[['mode','signal','pivot','cap','stop','reason']].to_string(index=False)
+        if run_history:
+            st.subheader('方式別の判定日数');st.dataframe(counts)
+            st.subheader('20営業日・翌始値確認・重複なし');tab=summary[(summary.保有本数==20)&summary.区分.str.contains('重複なし')];st.dataframe(tab.round(3),hide_index=True)
+            with st.expander('5・10・20日 全比較'):st.dataframe(summary.round(3),hide_index=True)
+            st.download_button('全事後検証CSV',e.to_csv(index=False).encode('utf-8-sig'),'masters_events.csv');st.download_button('日別条件CSV',f.to_csv().encode('utf-8-sig'),'masters_features.csv')
+            report+='\n【判定数】\n'+counts.to_string()+'\n【20日重複なし】\n'+tab.round(3).to_string(index=False,na_rep='不足')
+        st.caption('固定保有期間の共通検証。オニールのみ7%Stop＋ピボット20%利確の簡易比較（8週保有例外なし）。オニールの7%Stopは想定損失5%枠では必ず見送り。原著のその他の売却・買い増し・8週保有例外・フォロースルー日・決算前手仕舞い・業種確認・実約定は未実装。始値を見て同値で約定する仮定、手数料以外の滑り・税・為替なし。')
+        st.subheader('ChatGPT相談用レポート');st.code(report,language=None);st.download_button('レポート保存',report,'masters_report.txt')
+    except Exception as exc:st.error(f'実行できません：{exc}')
+
+def app():
+    import streamlit as st
+    st.set_page_config(page_title=VERSION,layout='wide')
+    choice=st.sidebar.radio('研究プログラム選択',['先人の売買法研究 v4.0','従来の谷線押し目 v3.0'])
+    if choice.startswith('先人'):masters_app(st)
+    else:legacy_app()
+
+if __name__=='__main__':app()
